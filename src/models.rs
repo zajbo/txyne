@@ -190,3 +190,104 @@ pub fn is_downloaded(entry_repo: &str, pattern: &str) -> Option<String> {
         })
         .map(|m| m.file)
 }
+
+// ---------------------------------------------------------------- online suggestions
+
+#[derive(Clone, Debug)]
+pub struct Suggestion {
+    pub repo: String,
+    pub params_b: f64,
+    pub size_gb: f64,
+    pub active_gb: f64,
+    pub downloads: u64,
+    pub likes: u64,
+}
+
+/// MoE active parameters from the name, e.g. "35B-A3B" → 3.0.
+fn active_params_b(name: &str) -> Option<f64> {
+    let l = name.to_lowercase();
+    let i = l.find("-a")?;
+    let rest = &l[i + 2..];
+    let end = rest.find('b')?;
+    rest[..end].parse::<f64>().ok().filter(|v| *v > 0.0)
+}
+
+/// Asks the Hugging Face API for popular GGUF translation models and keeps the 3 best
+/// model families that fit this machine (RAM and an estimated speed of at least 5 tk/s).
+pub fn search_online(hw: &crate::hw::HwInfo) -> anyhow::Result<Vec<Suggestion>> {
+    let mut cands: Vec<(String, f64, u64, u64)> = Vec::new(); // repo, params(B), downloads, likes
+    for q in ["translat", "hy-mt", "madlad", "tower"] {
+        let url = format!(
+            "https://huggingface.co/api/models?search={q}&filter=gguf&sort=downloads&direction=-1&limit=40\
+             &expand[]=downloads&expand[]=likes&expand[]=gguf"
+        );
+        let Ok(mut resp) = download::agent().get(&url).call() else { continue };
+        let Ok(v) = resp.body_mut().read_json::<serde_json::Value>() else { continue };
+        for m in v.as_array().cloned().unwrap_or_default() {
+            let id = m["id"].as_str().unwrap_or_default().to_string();
+            let l = id.to_lowercase();
+            if ["uncensored", "heretic", "abliterat", "-to-english", "mtp", "psy", "coder"]
+                .iter()
+                .any(|b| l.contains(b))
+                || !(l.contains("translat") || l.contains("-mt") || l.contains("madlad") || l.contains("tower"))
+            {
+                continue;
+            }
+            if m["gguf"]["architecture"].as_str() == Some("clip") {
+                continue;
+            }
+            let Some(total) = m["gguf"]["total"].as_u64() else { continue };
+            cands.push((id, total as f64 / 1e9, m["downloads"].as_u64().unwrap_or(0), m["likes"].as_u64().unwrap_or(0)));
+        }
+    }
+    // Group by model family (name without versions/sizes), so we do not suggest 3 versions of one model.
+    fn family(id: &str) -> String {
+        let name = id.rsplit('/').next().unwrap_or(id).to_lowercase();
+        name.split(['-', '_'])
+            .filter(|t| !t.is_empty() && !t.chars().any(|c| c.is_ascii_digit()))
+            .filter(|t| !["gguf", "it", "instruct", "preview", "i1"].contains(t))
+            .collect::<Vec<_>>()
+            .join("-")
+    }
+    let mut fams: std::collections::HashMap<String, Vec<(String, f64, u64, u64)>> = Default::default();
+    for c in cands {
+        fams.entry(family(&c.0)).or_default().push(c);
+    }
+    let mut picked: Vec<Suggestion> = Vec::new();
+    for (_, mut v) in fams {
+        // Biggest model that still runs comfortably (>= 5 tk/s), then most downloaded.
+        v.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.2.cmp(&a.2)));
+        for (repo, params_b, downloads, likes) in v {
+            let est = params_b * 0.62; // Q4_K_M ≈ 4.9 bit/weight
+            let act = active_params_b(&repo).map(|a| a * 0.62).unwrap_or(est);
+            if !hw.fits(est) || hw.estimate_tps(act) < 5.0 {
+                continue;
+            }
+            // Confirm a Q4_K_M file really exists and use its real size.
+            let Ok(files) = hf_resolve(&repo, "Q4_K_M") else { continue };
+            let size_gb = files.iter().map(|f| f.1).sum::<u64>() as f64 / 1e9;
+            if size_gb <= 0.0 || !hw.fits(size_gb) {
+                continue;
+            }
+            picked.push(Suggestion { repo, params_b, size_gb, active_gb: act * size_gb / est, downloads, likes });
+            break;
+        }
+    }
+    picked.sort_by(|a, b| b.downloads.cmp(&a.downloads));
+    picked.truncate(3);
+    Ok(picked)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[ignore = "needs network"]
+    fn search_live() {
+        let hw = crate::hw::HwInfo { ram_total_gb: 64.0, bandwidth_gbs: 22.0, ..Default::default() };
+        let r = super::search_online(&hw).unwrap();
+        for s in &r {
+            println!("{s:?} tps={:.1}", hw.estimate_tps(s.active_gb));
+        }
+        assert!(!r.is_empty());
+    }
+}

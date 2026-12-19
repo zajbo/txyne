@@ -86,6 +86,8 @@ pub struct TxyneApp {
     voice_dl: Option<Arc<Progress>>,
     local: Vec<models::LocalModel>,
     custom_repo: String,
+    online_rx: Option<Receiver<Result<Vec<models::Suggestion>, String>>>,
+    online: Option<Result<Vec<models::Suggestion>, String>>,
     custom_pattern: String,
     api_models: Arc<Mutex<Result<Vec<String>, String>>>,
     api_filter: String,
@@ -196,6 +198,8 @@ impl TxyneApp {
             voice_dl: None,
             local: models::local_models(),
             custom_repo: String::new(),
+            online_rx: None,
+            online: None,
             custom_pattern: "Q4_K_M".into(),
             api_models: Arc::new(Mutex::new(Ok(Vec::new()))),
             api_filter: String::new(),
@@ -469,6 +473,12 @@ impl TxyneApp {
     }
 
     fn poll_misc(&mut self) {
+        if let Some(rx) = &self.online_rx {
+            if let Ok(r) = rx.try_recv() {
+                self.online = Some(r);
+                self.online_rx = None;
+            }
+        }
         if let Some(rx) = &self.hw_rx {
             if let Ok(h) = rx.try_recv() {
                 self.hw = Some(h);
@@ -774,6 +784,66 @@ impl TxyneApp {
                         self.run_hw_test();
                     }
                 }
+            }
+
+            ui.add_space(10.0);
+            ui.heading("Best translation models for this computer (online)");
+            ui.label(RichText::new("Searches Hugging Face for popular GGUF translation models and keeps the 3 that fit your CPU/RAM/memory speed.").weak().small());
+            if self.hw.is_none() {
+                ui.label(RichText::new("Run the hardware test above first.").weak());
+            } else if self.online_rx.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Searching Hugging Face…");
+                });
+            } else if ui.button("🔎 Find best models online").clicked() {
+                let hw = self.hw.clone().unwrap();
+                let (tx, rx) = channel();
+                self.online_rx = Some(rx);
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(models::search_online(&hw).map_err(|e| e.to_string()));
+                    ctx.request_repaint();
+                });
+            }
+            match self.online.clone() {
+                Some(Err(e)) => {
+                    ui.colored_label(Color32::LIGHT_RED, e);
+                }
+                Some(Ok(v)) if v.is_empty() => {
+                    ui.label("Nothing suitable found.");
+                }
+                Some(Ok(v)) => {
+                    egui::Grid::new("online").num_columns(4).striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
+                        for s in &v {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&s.repo).strong());
+                                ui.label(RichText::new(format!("{:.1}B params · ⬇ {} · ♥ {}", s.params_b, s.downloads, s.likes)).weak().small());
+                            });
+                            ui.label(format!("{:.1} GB", s.size_gb));
+                            ui.label(match &self.hw {
+                                Some(h) => format!("~{:.0} tk/s", h.estimate_tps(s.active_gb)),
+                                None => "–".into(),
+                            });
+                            let downloading = self.downloads.iter().any(|(r, _)| *r == s.repo);
+                            if let Some(f) = models::is_downloaded(&s.repo, "Q4_K_M") {
+                                if self.cfg.local_model == f {
+                                    ui.label("✔ in use");
+                                } else if ui.button("Use").clicked() {
+                                    self.cfg.local_model = f;
+                                    self.cfg.backend = Backend::Local;
+                                    self.save();
+                                }
+                            } else if downloading {
+                                ui.label("downloading…");
+                            } else if ui.button("⬇ Download").clicked() {
+                                self.start_model_download(s.repo.clone(), "Q4_K_M".into());
+                            }
+                            ui.end_row();
+                        }
+                    });
+                }
+                None => {}
             }
 
             ui.add_space(10.0);
