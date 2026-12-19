@@ -82,6 +82,7 @@ pub struct TxyneApp {
     custom_repo: String,
     custom_pattern: String,
     api_models: Arc<Mutex<Result<Vec<String>, String>>>,
+    api_filter: String,
     confirm_delete: Option<String>,
 
     // voice
@@ -185,6 +186,7 @@ impl TxyneApp {
             custom_repo: String::new(),
             custom_pattern: "Q4_K_M".into(),
             api_models: Arc::new(Mutex::new(Ok(Vec::new()))),
+            api_filter: String::new(),
             confirm_delete: None,
             transcriber: Transcriber::new(),
             recorder: None,
@@ -982,10 +984,26 @@ impl TxyneApp {
                     let list = self.api_models.lock().unwrap().clone();
                     match list {
                         Ok(v) if !v.is_empty() => {
-                            ui.horizontal_wrapped(|ui| {
-                                for m in v {
-                                    if ui.selectable_label(self.cfg.api_model == m, &m).clicked() {
-                                        self.cfg.api_model = m;
+                            ui.horizontal(|ui| {
+                                ui.label("Search");
+                                ui.add(egui::TextEdit::singleline(&mut self.api_filter).hint_text("keywords, e.g. qwen 30b").desired_width(260.0));
+                                if !self.api_filter.is_empty() && ui.small_button("✕").clicked() {
+                                    self.api_filter.clear();
+                                }
+                            });
+                            let words: Vec<String> = self.api_filter.to_lowercase().split_whitespace().map(String::from).collect();
+                            let shown: Vec<&String> = v
+                                .iter()
+                                .filter(|m| {
+                                    let l = m.to_lowercase();
+                                    words.iter().all(|w| l.contains(w))
+                                })
+                                .collect();
+                            ui.label(RichText::new(format!("{} of {} models", shown.len(), v.len())).weak().small());
+                            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                                for m in shown {
+                                    if ui.selectable_label(self.cfg.api_model == *m, m).clicked() {
+                                        self.cfg.api_model = m.clone();
                                         changed = true;
                                     }
                                 }
@@ -1129,6 +1147,14 @@ impl TxyneApp {
             });
 
             ui.add_space(10.0);
+            ui.heading("Appearance");
+            ui.horizontal(|ui| {
+                ui.label("Theme");
+                for (v, l) in [("dark", "Dark"), ("light", "Light"), ("system", "System")] {
+                    changed |= ui.radio_value(&mut self.cfg.theme, v.to_string(), l).changed();
+                }
+            });
+            ui.add_space(8.0);
             ui.heading("Hotkey & behaviour");
             ui.horizontal(|ui| {
                 ui.label("Global hotkey");
@@ -1177,9 +1203,17 @@ impl TxyneApp {
                         EngineState::Stopped => (Color32::GRAY, "unloaded"),
                         EngineState::Error(_) => (Color32::from_rgb(230, 90, 90), "error"),
                     };
-                    ui.label(RichText::new("•").color(dot).size(22.0));
+                    if matches!(self.engine.state(), EngineState::Loading(_)) {
+                        ui.spinner();
+                    } else {
+                        ui.label(RichText::new("•").color(dot).size(22.0));
+                    }
                     let model = if self.cfg.local_model.is_empty() { "no model" } else { self.cfg.local_model.as_str() };
-                    ui.label(format!("llama.cpp {} · {model} · {st}", self.cfg.engine_variant.label()));
+                    if matches!(self.engine.state(), EngineState::Loading(_)) {
+                        ui.label(RichText::new(format!("Loading {model} into RAM…")).color(Color32::from_rgb(230, 180, 60)).strong());
+                    } else {
+                        ui.label(format!("llama.cpp {} · {model} · {st}", self.cfg.engine_variant.label()));
+                    }
                     if let EngineState::Error(e) = self.engine.state() {
                         ui.label(RichText::new("⚠").color(Color32::LIGHT_RED)).on_hover_text(e);
                     }
@@ -1189,6 +1223,11 @@ impl TxyneApp {
                     let model = if self.cfg.api_model.is_empty() { "(default)" } else { self.cfg.api_model.as_str() };
                     ui.label(format!("API {} · {model}", self.cfg.api_url));
                 }
+            }
+            if self.transcriber.is_loading() {
+                ui.separator();
+                ui.spinner();
+                ui.label(RichText::new("Loading voice model into RAM…").color(Color32::from_rgb(230, 180, 60)).strong());
             }
             ui.separator();
             if self.last_tps > 0.0 {
@@ -1215,6 +1254,11 @@ impl eframe::App for TxyneApp {
         self.poll_translation();
         self.poll_misc();
         self.refresh_resources();
+        ctx.set_theme(match self.cfg.theme.as_str() {
+            "light" => egui::ThemePreference::Light,
+            "system" => egui::ThemePreference::System,
+            _ => egui::ThemePreference::Dark,
+        });
 
         // Close button → hide to tray (Quit is in the tray menu).
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
@@ -1320,7 +1364,7 @@ fn setup_style(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(fonts);
-    ctx.global_style_mut(|s| {
+    ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         s.spacing.button_padding = egui::vec2(10.0, 5.0);
         for (ts, size) in [

@@ -79,6 +79,8 @@ pub struct Config {
     pub notify_only_background: bool,
     /// Let the LLM identify the source language before translating.
     pub auto_detect: bool,
+    /// "dark" | "light" | "system"
+    pub theme: String,
     /// Manually chosen source language when auto_detect is off.
     pub source_lang: String,
 }
@@ -111,6 +113,7 @@ impl Default for Config {
             voice_lang: "cs".into(),
             notify_only_background: false,
             auto_detect: true,
+            theme: "dark".into(),
             source_lang: "cs".into(),
         }
     }

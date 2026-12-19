@@ -8,20 +8,21 @@ use crate::config::voice_dir;
 use crate::download::{self, Progress};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use transcribe_rs::onnx::canary::{CanaryModel, CanaryParams};
 use transcribe_rs::onnx::Quantization;
 
 const ORT_VERSION: &str = "1.24.2"; // matches ort 2.0.0-rc.12
-const HF_REPO: &str = "istupakov/canary-1b-v2-onnx";
-/// Required files (int8). External-data side files (*.onnx.data) are picked up via the HF listing.
-const MODEL_FILES: &[&str] = &[
-    "encoder-model.int8.onnx",
-    "decoder-model.int8.onnx",
-    "nemo128.onnx",
-    "vocab.txt",
+/// Model files (int8). The upstream repo was re-exported on 2026-12-16 (new decoder interface, no
+/// nemo128.onnx on `main`), so we pin the older revision that transcribe-rs 0.3.x understands.
+/// The NeMo 128-mel preprocessor is shared with Parakeet.
+const MODEL_FILES: &[(&str, &str)] = &[
+    ("encoder-model.int8.onnx", "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/onnx-asr-v0.13/encoder-model.int8.onnx"),
+    ("decoder-model.int8.onnx", "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/onnx-asr-v0.13/decoder-model.int8.onnx"),
+    ("vocab.txt", "https://huggingface.co/istupakov/canary-1b-v2-onnx/resolve/onnx-asr-v0.13/vocab.txt"),
+    ("nemo128.onnx", "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/nemo128.onnx"),
 ];
 
 /// Languages Canary 1B v2 can transcribe (subset shown in the UI).
@@ -35,7 +36,7 @@ fn model_dir() -> PathBuf {
 }
 
 pub fn is_installed() -> bool {
-    ort_dll().exists() && MODEL_FILES.iter().all(|f| model_dir().join(f).exists())
+    ort_dll().exists() && MODEL_FILES.iter().all(|(f, _)| model_dir().join(f).exists())
 }
 
 /// Download ONNX Runtime DLL + Canary model. Worker thread.
@@ -56,16 +57,11 @@ pub fn install(p: Arc<Progress>) {
         }
         // 2) Canary model files
         p.set_label("Checking model files…");
-        let files = model_file_list();
-        let urls: Vec<(String, &str)> = files
-            .iter()
-            .map(|(f, _)| (format!("https://huggingface.co/{HF_REPO}/resolve/main/{f}"), f.as_str()))
-            .collect();
-        let sizes: Vec<u64> = files.iter().map(|f| f.1).collect();
+        let sizes: Vec<u64> = MODEL_FILES.iter().map(|(_, u)| download::head_size(u)).collect();
         p.total.store(sizes.iter().sum(), Ordering::Relaxed);
         p.done.store(0, Ordering::Relaxed);
         let mut base = 0;
-        for ((url, f), size) in urls.iter().zip(sizes) {
+        for ((f, url), size) in MODEL_FILES.iter().zip(sizes) {
             p.set_label(&format!("Downloading voice model: {f}"));
             download::download(url, &model_dir().join(f), &p, base)?;
             base += size;
@@ -78,55 +74,6 @@ pub fn install(p: Arc<Progress>) {
             p.finished.store(true, Ordering::Relaxed);
         }
         Err(e) => p.fail(e),
-    }
-}
-
-/// (file, size) to download: required files + any external-data companions.
-fn model_file_list() -> Vec<(String, u64)> {
-    let url = format!("https://huggingface.co/api/models/{HF_REPO}/tree/main");
-    let listing: Option<Vec<(String, u64)>> = download::agent()
-        .get(&url)
-        .call()
-        .ok()
-        .and_then(|mut r| r.body_mut().read_json::<serde_json::Value>().ok())
-        .and_then(|v| {
-            v.as_array().map(|a| {
-                a.iter()
-                    .filter_map(|f| {
-                        let p = f["path"].as_str()?.to_string();
-                        let size = f["lfs"]["size"].as_u64().or(f["size"].as_u64()).unwrap_or(0);
-                        Some((p, size))
-                    })
-                    .collect()
-            })
-        });
-    match listing {
-        Some(all) => {
-            let mut out: Vec<(String, u64)> = all
-                .iter()
-                .filter(|(p, _)| {
-                    MODEL_FILES.contains(&p.as_str())
-                        || MODEL_FILES.iter().any(|m| p.starts_with(m) && p.ends_with(".data"))
-                })
-                .cloned()
-                .collect();
-            for m in MODEL_FILES {
-                if !out.iter().any(|(p, _)| p == m) {
-                    out.push((m.to_string(), download::head_size(&format!(
-                        "https://huggingface.co/{HF_REPO}/resolve/main/{m}"
-                    ))));
-                }
-            }
-            out
-        }
-        None => MODEL_FILES
-            .iter()
-            .map(|m| {
-                (m.to_string(), download::head_size(&format!(
-                    "https://huggingface.co/{HF_REPO}/resolve/main/{m}"
-                )))
-            })
-            .collect(),
     }
 }
 
@@ -146,31 +93,42 @@ fn init_ort() -> anyhow::Result<()> {
 /// Lazily loaded speech model shared between threads.
 pub struct Transcriber {
     model: Mutex<Option<CanaryModel>>,
+    loaded: AtomicBool,
+    loading: AtomicBool,
 }
 
 impl Transcriber {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { model: Mutex::new(None) })
+        Arc::new(Self { model: Mutex::new(None), loaded: AtomicBool::new(false), loading: AtomicBool::new(false) })
     }
 
     pub fn is_loaded(&self) -> bool {
-        self.model.lock().map(|m| m.is_some()).unwrap_or(false)
+        self.loaded.load(Ordering::Relaxed)
+    }
+
+    /// True while the model is being read into RAM (never blocks the UI thread).
+    pub fn is_loading(&self) -> bool {
+        self.loading.load(Ordering::Relaxed)
     }
 
     pub fn load(&self) -> anyhow::Result<()> {
         let mut m = self.model.lock().unwrap();
         if m.is_none() {
-            init_ort()?;
-            *m = Some(
+            self.loading.store(true, Ordering::Relaxed);
+            let r = init_ort().and_then(|_| {
                 CanaryModel::load(&model_dir(), &Quantization::Int8)
-                    .map_err(|e| anyhow::anyhow!("load voice model: {e}"))?,
-            );
+                    .map_err(|e| anyhow::anyhow!("load voice model: {e}"))
+            });
+            self.loading.store(false, Ordering::Relaxed);
+            *m = Some(r?);
+            self.loaded.store(true, Ordering::Relaxed);
         }
         Ok(())
     }
 
     pub fn unload(&self) {
         *self.model.lock().unwrap() = None;
+        self.loaded.store(false, Ordering::Relaxed);
     }
 
     /// 16 kHz mono f32 → text in `lang`.
