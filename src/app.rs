@@ -45,7 +45,7 @@ pub struct TxyneApp {
     current_hotkey: Option<HotKey>,
     hotkey_edit: String,
     hotkey_msg: String,
-    _tray: Option<tray_icon::TrayIcon>,
+    tray: Option<tray_icon::TrayIcon>,
 
     // translation
     input: String,
@@ -61,6 +61,12 @@ pub struct TxyneApp {
     cancel: Arc<AtomicBool>,
     last_tps: f64,
     last_tokens: u64,
+    trans_started: Option<Instant>,
+    last_total: Option<Duration>,
+    ram_free: u64,
+    tray_tx: Sender<AppEvent>,
+    tray_misses: u32,
+    last_tray_check: Instant,
     last_pair: (String, String),
     error: Option<String>,
     focus_input: bool,
@@ -156,7 +162,7 @@ impl TxyneApp {
             hotkeys: GlobalHotKeyManager::new().ok(),
             current_hotkey: None,
             hotkey_msg: String::new(),
-            _tray: tray,
+            tray,
             input: String::new(),
             output: String::new(),
             model_detected: None,
@@ -169,6 +175,12 @@ impl TxyneApp {
             cancel: Arc::new(AtomicBool::new(false)),
             last_tps: 0.0,
             last_tokens: 0,
+            trans_started: None,
+            last_total: None,
+            ram_free: 0,
+            tray_tx: tx.clone(),
+            tray_misses: 0,
+            last_tray_check: Instant::now(),
             last_pair: (String::new(), String::new()),
             error: None,
             focus_input: true,
@@ -268,6 +280,7 @@ impl TxyneApp {
         self.output.clear();
         self.error = None;
         self.busy = true;
+        self.trans_started = Some(Instant::now());
         self.model_detected = None;
         self.last_pair = (self.source_code(), self.target_code());
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -353,6 +366,7 @@ impl TxyneApp {
                 LlmEvent::Done { tokens_per_sec, tokens } => {
                     self.last_tps = tokens_per_sec;
                     self.last_tokens = tokens;
+                    self.last_total = self.trans_started.map(|t| t.elapsed());
                     self.output = self.output.trim_end().to_string();
                     finished = true;
                     self.notify_done();
@@ -448,6 +462,8 @@ impl TxyneApp {
             );
             self.ram_app = sys.process(me).map(|p| p.memory()).unwrap_or(0);
             self.ram_engine = eng.and_then(|p| sys.process(p)).map(|p| p.memory()).unwrap_or(0);
+            sys.refresh_memory();
+            self.ram_free = sys.available_memory();
         }
         self.engine.tick(&self.cfg);
     }
@@ -664,12 +680,12 @@ impl TxyneApp {
         } else if transcribing {
             "⏳ Transcribing…".to_string()
         } else {
-            "🎤 Hold to talk".to_string()
+            "🎤 Click to talk".to_string()
         };
         let btn = egui::Button::new(label).fill(if recording { Color32::from_rgb(150, 40, 40) } else { ui.visuals().widgets.inactive.bg_fill });
         let r = ui.add_enabled(!transcribing, btn);
-        let down = r.is_pointer_button_down_on();
-        if down && !recording && !transcribing {
+        let clicked = r.clicked();
+        if clicked && !recording && !transcribing {
             if !self.transcriber.is_loaded() {
                 // warm up model while the user speaks
                 let t = self.transcriber.clone();
@@ -680,7 +696,7 @@ impl TxyneApp {
             let ctx = self.ctx.clone();
             self.recorder = Some(Recorder::start(move || ctx.request_repaint()));
         }
-        if !down && recording {
+        if clicked && recording {
             let rec = self.recorder.take().unwrap();
             let (tx, rx) = channel();
             self.stt_rx = Some(rx);
@@ -1174,6 +1190,7 @@ impl TxyneApp {
                 changed |= ui.checkbox(&mut self.cfg.notify_only_background, "only when Txyne is in the background").changed();
             });
             changed |= ui.checkbox(&mut self.cfg.start_hidden, "Start hidden in tray").changed();
+            changed |= ui.checkbox(&mut self.cfg.hide_on_minimize, "Hide to system tray when minimized").changed();
 
             ui.add_space(10.0);
             ui.heading("Voice input");
@@ -1236,7 +1253,12 @@ impl TxyneApp {
                 ui.label("– tk/s");
             }
             ui.separator();
-            let mut ram = format!("RAM app {}", human_bytes(self.ram_app));
+            match self.last_total {
+                Some(d) => ui.label(format!("last {:.1} s", d.as_secs_f32())).on_hover_text("Total time of the last translation (incl. language detection and model loading)"),
+                None => ui.label("last – s"),
+            };
+            ui.separator();
+            let mut ram = format!("FreeRAM {} · app {}", human_bytes(self.ram_free), human_bytes(self.ram_app));
             if self.ram_engine > 0 {
                 ram.push_str(&format!(" · engine {}", human_bytes(self.ram_engine)));
             }
@@ -1267,10 +1289,21 @@ impl eframe::App for TxyneApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
         // Minimize → hide to tray as well (restore via tray icon or hotkey).
-        if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) && !self.quitting {
+        if self.cfg.hide_on_minimize && ctx.input(|i| i.viewport().minimized.unwrap_or(false)) && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             platform::hide_window();
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        // Tray watchdog: if Windows dropped the icon, rebuild it.
+        if cfg!(windows) && self.last_tray_check.elapsed() > Duration::from_secs(3) {
+            self.last_tray_check = Instant::now();
+            let missing = self.tray.as_ref().map(|t| t.rect().is_none()).unwrap_or(true);
+            self.tray_misses = if missing { self.tray_misses + 1 } else { 0 };
+            if self.tray_misses >= 2 {
+                self.tray_misses = 0;
+                self.tray = None;
+                self.tray = build_tray(self.tray_tx.clone(), ctx.clone());
+            }
         }
         // Periodic refresh for status bar / keep-alive.
         ctx.request_repaint_after(Duration::from_secs(2));
