@@ -1,0 +1,168 @@
+//! Persistent configuration (TOML in %APPDATA%\Txyne\config.toml) and data paths.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub const APP_NAME: &str = "Txyne";
+
+pub const DEFAULT_PROMPT: &str = "You are a professional translator. Translate the user's text from {source} to {target}. \
+Preserve meaning, tone, formatting, line breaks, names and numbers. \
+Output only the translation: no explanations, no notes, no quotes.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Backend {
+    /// Any OpenAI-compatible endpoint (Ollama, LM Studio, llama-server, cloud...).
+    Api,
+    /// Txyne downloads and runs its own llama.cpp `llama-server`.
+    Local,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EngineVariant {
+    Cpu,
+    Vulkan,
+}
+
+impl EngineVariant {
+    pub fn label(self) -> &'static str {
+        match self {
+            EngineVariant::Cpu => "CPU",
+            EngineVariant::Vulkan => "Vulkan (GPU)",
+        }
+    }
+    /// Part of the llama.cpp release asset name: llama-bXXXX-bin-win-{tag}-x64.zip
+    pub fn asset_tag(self) -> &'static str {
+        match self {
+            EngineVariant::Cpu => "cpu",
+            EngineVariant::Vulkan => "vulkan",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    // --- general ---
+    pub hotkey: String,
+    pub capture_selection: bool,
+    pub auto_translate_on_hotkey: bool,
+    pub notify_on_done: bool,
+    pub start_hidden: bool,
+    /// Smart pair: text in `primary_lang` (or close relatives) goes to `secondary_lang`,
+    /// anything else goes to `primary_lang`. Codes are ISO 639-1.
+    pub primary_lang: String,
+    pub secondary_lang: String,
+
+    // --- LLM ---
+    pub backend: Backend,
+    pub api_url: String,
+    pub api_key: String,
+    pub api_model: String,
+    pub temperature: f32,
+    pub system_prompt: String,
+
+    // --- local engine ---
+    pub engine_variant: EngineVariant,
+    pub local_model: String, // file name inside models dir
+    pub ctx_size: u32,
+    pub threads: u32, // 0 = auto
+    /// Minutes the model stays in RAM after last use. 0 = keep while app runs.
+    pub keep_alive_min: u32,
+    pub unload_on_exit: bool,
+    pub port: u16,
+
+    // --- voice ---
+    pub voice_enabled: bool,
+    pub voice_preload: bool,
+    /// Language spoken into the microphone (Canary needs a hint).
+    pub voice_lang: String,
+    pub notify_only_background: bool,
+    /// Let the LLM identify the source language before translating.
+    pub auto_detect: bool,
+    /// Manually chosen source language when auto_detect is off.
+    pub source_lang: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            hotkey: "Ctrl+Alt+T".into(),
+            capture_selection: true,
+            auto_translate_on_hotkey: true,
+            notify_on_done: true,
+            start_hidden: false,
+            primary_lang: "cs".into(),
+            secondary_lang: "en".into(),
+            backend: Backend::Local,
+            api_url: "http://localhost:11434/v1".into(),
+            api_key: String::new(),
+            api_model: String::new(),
+            temperature: 0.2,
+            system_prompt: DEFAULT_PROMPT.into(),
+            engine_variant: EngineVariant::Cpu,
+            local_model: String::new(),
+            ctx_size: 8192,
+            threads: 0,
+            keep_alive_min: 15,
+            unload_on_exit: true,
+            port: 18733,
+            voice_enabled: true,
+            voice_preload: false,
+            voice_lang: "cs".into(),
+            notify_only_background: false,
+            auto_detect: true,
+            source_lang: "cs".into(),
+        }
+    }
+}
+
+impl Config {
+    pub fn load() -> Self {
+        std::fs::read_to_string(config_file())
+            .ok()
+            .and_then(|s| toml::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let path = config_file();
+        if let Some(p) = path.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        if let Ok(s) = toml::to_string_pretty(self) {
+            let _ = std::fs::write(path, s);
+        }
+    }
+}
+
+fn config_file() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(APP_NAME)
+        .join("config.toml")
+}
+
+/// %LOCALAPPDATA%\Txyne
+pub fn data_dir() -> PathBuf {
+    let d = dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(APP_NAME);
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+pub fn sub_dir(name: &str) -> PathBuf {
+    let d = data_dir().join(name);
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+pub fn models_dir() -> PathBuf {
+    sub_dir("models")
+}
+pub fn engine_dir() -> PathBuf {
+    sub_dir("engine")
+}
+pub fn voice_dir() -> PathBuf {
+    sub_dir("voice")
+}

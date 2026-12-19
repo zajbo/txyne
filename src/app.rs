@@ -1,0 +1,1423 @@
+//! Main window: two-pane translator, Models tab, Settings tab, status bar.
+
+use crate::config::{Backend, Config, EngineVariant, DEFAULT_PROMPT};
+use crate::download::{human_bytes, Progress};
+use crate::engine::{self, Engine, EngineState};
+use crate::hw::{self, HwInfo};
+use crate::lang;
+use crate::llm::{self, LlmEvent};
+use crate::models;
+use crate::platform;
+use crate::voice::{self, Recorder, Transcriber};
+use egui::{Color32, RichText};
+use global_hotkey::{hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Events from background threads (hotkey, tray) to the UI.
+pub enum AppEvent {
+    Hotkey(Option<String>),
+    Show,
+    Quit,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Translate,
+    Models,
+    Settings,
+}
+
+pub struct Shared {
+    pub hotkey_id: AtomicU32,
+    pub capture_selection: AtomicBool,
+}
+
+pub struct TxyneApp {
+    cfg: Config,
+    tab: Tab,
+    ctx: egui::Context,
+    events: Receiver<AppEvent>,
+    shared: Arc<Shared>,
+    hotkeys: Option<GlobalHotKeyManager>,
+    current_hotkey: Option<HotKey>,
+    hotkey_edit: String,
+    hotkey_msg: String,
+    _tray: Option<tray_icon::TrayIcon>,
+
+    // translation
+    input: String,
+    output: String,
+    /// Source language reported by the model for the current text.
+    model_detected: Option<String>,
+    tgt_choice: String, // "auto" or code
+    detected: Option<lang::Detection>,
+    detected_for: String,
+    busy: bool,
+    phase: String,
+    llm_rx: Option<Receiver<LlmEvent>>,
+    cancel: Arc<AtomicBool>,
+    last_tps: f64,
+    last_tokens: u64,
+    last_pair: (String, String),
+    error: Option<String>,
+    focus_input: bool,
+
+    // engine & resources
+    engine: Arc<Engine>,
+    sys: Option<sysinfo::System>,
+    last_sys: Instant,
+    ram_engine: u64,
+    ram_app: u64,
+
+    // models / hardware
+    hw: Option<HwInfo>,
+    hw_rx: Option<Receiver<HwInfo>>,
+    downloads: Vec<(String, Arc<Progress>)>,
+    engine_dl: Option<Arc<Progress>>,
+    voice_dl: Option<Arc<Progress>>,
+    local: Vec<models::LocalModel>,
+    custom_repo: String,
+    custom_pattern: String,
+    api_models: Arc<Mutex<Result<Vec<String>, String>>>,
+    confirm_delete: Option<String>,
+
+    // voice
+    transcriber: Arc<Transcriber>,
+    recorder: Option<Recorder>,
+    stt_rx: Option<Receiver<anyhow::Result<String>>>,
+    stt_started: Option<Instant>,
+    stt_ms: u128,
+
+    quitting: bool,
+}
+
+impl TxyneApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        setup_style(&ctx);
+
+        #[cfg(windows)]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = cc.window_handle() {
+                if let RawWindowHandle::Win32(w) = h.as_raw() {
+                    platform::set_hwnd(w.hwnd.get());
+                }
+            }
+        }
+        platform::register_toast_app();
+
+        let cfg = Config::load();
+        let (tx, rx) = channel();
+        let shared = Arc::new(Shared {
+            hotkey_id: AtomicU32::new(0),
+            capture_selection: AtomicBool::new(cfg.capture_selection),
+        });
+
+        // Global hotkey: handled on the event-loop thread, work moved to a worker.
+        {
+            let tx = tx.clone();
+            let ctx = ctx.clone();
+            let shared = shared.clone();
+            GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
+                if e.state != HotKeyState::Pressed || e.id != shared.hotkey_id.load(Ordering::SeqCst) {
+                    return;
+                }
+                if platform::is_foreground() {
+                    platform::hide_window();
+                    return;
+                }
+                let tx = tx.clone();
+                let ctx = ctx.clone();
+                let grab = shared.capture_selection.load(Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let sel = if grab { platform::grab_selection() } else { None };
+                    let _ = tx.send(AppEvent::Hotkey(sel));
+                    platform::show_window();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.request_repaint();
+                });
+            }));
+        }
+        let tray = build_tray(tx.clone(), ctx.clone());
+
+        let mut app = Self {
+            hotkey_edit: cfg.hotkey.clone(),
+            cfg,
+            tab: Tab::Translate,
+            ctx: ctx.clone(),
+            events: rx,
+            shared,
+            hotkeys: GlobalHotKeyManager::new().ok(),
+            current_hotkey: None,
+            hotkey_msg: String::new(),
+            _tray: tray,
+            input: String::new(),
+            output: String::new(),
+            model_detected: None,
+            tgt_choice: "auto".into(),
+            detected: None,
+            detected_for: String::new(),
+            busy: false,
+            phase: String::new(),
+            llm_rx: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            last_tps: 0.0,
+            last_tokens: 0,
+            last_pair: (String::new(), String::new()),
+            error: None,
+            focus_input: true,
+            engine: Engine::new(),
+            sys: sysinfo::System::new().ok(),
+            last_sys: Instant::now() - Duration::from_secs(10),
+            ram_engine: 0,
+            ram_app: 0,
+            hw: None,
+            hw_rx: None,
+            downloads: Vec::new(),
+            engine_dl: None,
+            voice_dl: None,
+            local: models::local_models(),
+            custom_repo: String::new(),
+            custom_pattern: "Q4_K_M".into(),
+            api_models: Arc::new(Mutex::new(Ok(Vec::new()))),
+            confirm_delete: None,
+            transcriber: Transcriber::new(),
+            recorder: None,
+            stt_rx: None,
+            stt_started: None,
+            stt_ms: 0,
+            quitting: false,
+        };
+        app.apply_hotkey();
+        if app.cfg.voice_enabled && app.cfg.voice_preload && voice::is_installed() {
+            let t = app.transcriber.clone();
+            std::thread::spawn(move || {
+                let _ = t.load();
+            });
+        }
+        if app.cfg.start_hidden {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        app
+    }
+
+    fn apply_hotkey(&mut self) {
+        let Some(mgr) = &self.hotkeys else {
+            self.hotkey_msg = "Global hotkeys unavailable".into();
+            return;
+        };
+        if let Some(old) = self.current_hotkey.take() {
+            let _ = mgr.unregister(old);
+        }
+        match self.cfg.hotkey.parse::<HotKey>() {
+            Ok(hk) => match mgr.register(hk) {
+                Ok(()) => {
+                    self.shared.hotkey_id.store(hk.id(), Ordering::SeqCst);
+                    self.current_hotkey = Some(hk);
+                    self.hotkey_msg = format!("Active: {}", self.cfg.hotkey);
+                }
+                Err(e) => self.hotkey_msg = format!("Cannot register (in use?): {e}"),
+            },
+            Err(e) => self.hotkey_msg = format!("Invalid hotkey: {e}"),
+        }
+    }
+
+    fn save(&self) {
+        self.cfg.save();
+        self.shared.capture_selection.store(self.cfg.capture_selection, Ordering::SeqCst);
+    }
+
+    // ------------------------------------------------------------ translation
+
+    fn source_code(&self) -> String {
+        if !self.cfg.auto_detect {
+            return self.cfg.source_lang.clone();
+        }
+        if let Some(m) = &self.model_detected {
+            return m.clone();
+        }
+        self.detected.as_ref().map(|d| d.code.to_string()).unwrap_or_default()
+    }
+
+    fn target_code(&self) -> String {
+        if self.tgt_choice != "auto" {
+            return self.tgt_choice.clone();
+        }
+        let src = self.source_code();
+        lang::smart_target(&src, &self.cfg.primary_lang, &self.cfg.secondary_lang)
+    }
+
+    fn start_translation(&mut self) {
+        let text = self.input.trim().to_string();
+        if text.is_empty() || self.busy {
+            return;
+        }
+        self.update_detection();
+        // Quick local guess – used as fallback if the model cannot tell.
+        let hint = self.detected.as_ref().map(|d| d.code.to_string()).unwrap_or_default();
+        let fixed_src = (!self.cfg.auto_detect).then(|| self.cfg.source_lang.clone());
+        let fixed_tgt = (self.tgt_choice != "auto").then(|| self.tgt_choice.clone());
+
+        self.output.clear();
+        self.error = None;
+        self.busy = true;
+        self.model_detected = None;
+        self.last_pair = (self.source_code(), self.target_code());
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel();
+        self.llm_rx = Some(rx);
+        let cfg = self.cfg.clone();
+        let engine = self.engine.clone();
+        let cancel = self.cancel.clone();
+        let ctx = self.ctx.clone();
+        self.phase = match cfg.backend {
+            Backend::Local => "Starting engine…".into(),
+            Backend::Api => "Translating…".into(),
+        };
+        std::thread::spawn(move || {
+            let (base, key, model) = match cfg.backend {
+                Backend::Api => (cfg.api_url.clone(), cfg.api_key.clone(), cfg.api_model.clone()),
+                Backend::Local => {
+                    ctx.request_repaint();
+                    if let Err(e) = engine.ensure_running(&cfg) {
+                        let _ = tx.send(LlmEvent::Error(e.to_string()));
+                        ctx.request_repaint();
+                        return;
+                    }
+                    (Engine::base_url(&cfg), String::new(), cfg.local_model.clone())
+                }
+            };
+            // 1) Source language: fixed by the user, or asked from the model.
+            let src = match fixed_src {
+                Some(s) => s,
+                None => {
+                    let codes: Vec<&str> = lang::LANGUAGES.iter().map(|l| l.code).collect();
+                    let s = llm::detect_language(&base, &key, &model, &text, &codes)
+                        .unwrap_or_else(|_| hint.clone());
+                    let _ = tx.send(LlmEvent::Detected(s.clone()));
+                    ctx.request_repaint();
+                    s
+                }
+            };
+            if cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(LlmEvent::Error("cancelled".into()));
+                return;
+            }
+            // 2) Target: fixed or smart pair.
+            let tgt = fixed_tgt
+                .unwrap_or_else(|| lang::smart_target(&src, &cfg.primary_lang, &cfg.secondary_lang));
+            let src_name = if src.is_empty() { "the source language".to_string() } else { lang::name(&src).to_string() };
+            let system = cfg
+                .system_prompt
+                .replace("{source}", &src_name)
+                .replace("{target}", lang::name(&tgt));
+            let req = llm::Request {
+                base_url: base,
+                api_key: key,
+                model,
+                system,
+                user: text,
+                temperature: cfg.temperature,
+            };
+            let c2 = ctx.clone();
+            llm::stream(req, tx, cancel, move || c2.request_repaint());
+            engine.touch();
+        });
+    }
+
+    fn poll_translation(&mut self) {
+        let Some(rx) = &self.llm_rx else { return };
+        let mut finished = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                LlmEvent::Detected(code) => {
+                    self.model_detected = Some(code);
+                    self.last_pair = (self.source_code(), self.target_code());
+                    self.phase = "Translating…".into();
+                }
+                LlmEvent::Token(t) => {
+                    if self.output.is_empty() {
+                        self.output.push_str(t.trim_start());
+                    } else {
+                        self.output.push_str(&t);
+                    }
+                    self.phase = "Translating…".into();
+                }
+                LlmEvent::Done { tokens_per_sec, tokens } => {
+                    self.last_tps = tokens_per_sec;
+                    self.last_tokens = tokens;
+                    self.output = self.output.trim_end().to_string();
+                    finished = true;
+                    self.notify_done();
+                }
+                LlmEvent::Error(e) => {
+                    self.error = Some(e);
+                    finished = true;
+                }
+            }
+        }
+        if finished {
+            self.busy = false;
+            self.llm_rx = None;
+            self.phase.clear();
+        } else if self.busy && matches!(self.engine.state(), EngineState::Loading(_)) {
+            self.phase = "Loading model into RAM…".into();
+        }
+    }
+
+    fn notify_done(&self) {
+        if !self.cfg.notify_on_done || self.output.is_empty() {
+            return;
+        }
+        if self.cfg.notify_only_background && platform::is_foreground() {
+            return;
+        }
+        let (s, t) = &self.last_pair;
+        let title = format!(
+            "Txyne · {} → {}",
+            if s.is_empty() { "?".to_string() } else { s.to_uppercase() },
+            t.to_uppercase()
+        );
+        let mut body: String = self.output.chars().take(180).collect();
+        if self.output.chars().count() > 180 {
+            body.push('…');
+        }
+        platform::notify(&title, &body);
+    }
+
+    fn update_detection(&mut self) {
+        if self.detected_for != self.input {
+            if !self.busy {
+                self.model_detected = None;
+            }
+            self.detected = lang::detect(&self.input);
+            self.detected_for = self.input.clone();
+        }
+    }
+
+    // ------------------------------------------------------------ background
+
+    fn handle_events(&mut self) {
+        while let Ok(ev) = self.events.try_recv() {
+            match ev {
+                AppEvent::Hotkey(sel) => {
+                    self.tab = Tab::Translate;
+                    self.focus_input = true;
+                    if let Some(s) = sel {
+                        self.input = s;
+                        if self.cfg.auto_translate_on_hotkey {
+                            self.start_translation();
+                        }
+                    }
+                }
+                AppEvent::Show => {
+                    self.focus_input = true;
+                }
+                AppEvent::Quit => {
+                    self.quitting = true;
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    fn refresh_resources(&mut self) {
+        if self.last_sys.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_sys = Instant::now();
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate};
+        let me = Pid::from_u32(std::process::id());
+        let mut pids = vec![me];
+        let eng = self.engine.pid().map(Pid::from_u32);
+        if let Some(p) = eng {
+            pids.push(p);
+        }
+        if let Some(sys) = self.sys.as_mut() {
+            sys.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&pids),
+                true,
+                ProcessRefreshKind::nothing().with_memory(),
+            );
+            self.ram_app = sys.process(me).map(|p| p.memory()).unwrap_or(0);
+            self.ram_engine = eng.and_then(|p| sys.process(p)).map(|p| p.memory()).unwrap_or(0);
+        }
+        self.engine.tick(&self.cfg);
+    }
+
+    fn poll_misc(&mut self) {
+        if let Some(rx) = &self.hw_rx {
+            if let Ok(h) = rx.try_recv() {
+                self.hw = Some(h);
+                self.hw_rx = None;
+            }
+        }
+        if let Some(rx) = &self.stt_rx {
+            if let Ok(r) = rx.try_recv() {
+                self.stt_rx = None;
+                self.stt_ms = self.stt_started.take().map(|t| t.elapsed().as_millis()).unwrap_or(0);
+                match r {
+                    Ok(text) if !text.is_empty() => {
+                        if !self.input.is_empty() && !self.input.ends_with(char::is_whitespace) {
+                            self.input.push(' ');
+                        }
+                        self.input.push_str(&text);
+                        self.focus_input = true;
+                    }
+                    Ok(_) => {}
+                    Err(e) => self.error = Some(format!("Voice: {e}")),
+                }
+            }
+        }
+        let before = self.downloads.len();
+        self.downloads.retain(|(_, p)| !(p.finished.load(Ordering::Relaxed) && p.error().is_none()));
+        if self.downloads.len() != before {
+            self.local = models::local_models();
+            if self.cfg.local_model.is_empty() {
+                if let Some(m) = self.local.first() {
+                    self.cfg.local_model = m.file.clone();
+                    self.save();
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ UI: translate
+
+    fn ui_translate(&mut self, ui: &mut egui::Ui) {
+        self.update_detection();
+        // Language bar
+        ui.horizontal(|ui| {
+            // Source language: model auto-detection, or a manual list.
+            if ui
+                .checkbox(&mut self.cfg.auto_detect, "Auto-detect")
+                .on_hover_text("The model identifies the source language before translating")
+                .changed()
+            {
+                if !self.cfg.auto_detect {
+                    // Pre-select whatever we detected so far.
+                    let cur = self.source_code();
+                    if !cur.is_empty() {
+                        self.cfg.source_lang = cur;
+                    }
+                }
+                self.save();
+            }
+            if self.cfg.auto_detect {
+                let (txt, hover) = match (&self.model_detected, &self.detected) {
+                    (Some(m), _) => (format!("{} ✔", lang::name(m)), "identified by the model"),
+                    (None, Some(d)) => (format!("{}?", lang::name(d.code)), "quick local guess – the model decides when you translate"),
+                    _ => ("–".to_string(), "type some text"),
+                };
+                ui.add_sized([150.0, 20.0], egui::Label::new(RichText::new(txt).strong()))
+                    .on_hover_text(hover);
+            } else if code_combo(ui, "src", &mut self.cfg.source_lang) {
+                self.save();
+            }
+            if ui.button("↔").on_hover_text("Swap languages").clicked() {
+                let s = self.source_code();
+                let t = self.target_code();
+                if !s.is_empty() {
+                    self.cfg.auto_detect = false;
+                    self.cfg.source_lang = t;
+                    self.tgt_choice = s;
+                    self.save();
+                }
+                if !self.output.is_empty() {
+                    std::mem::swap(&mut self.input, &mut self.output);
+                }
+            }
+            let tgt_auto = format!("Smart · {}", lang::name(&self.target_code()));
+            lang_combo(ui, "tgt", &mut self.tgt_choice, &tgt_auto);
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.busy {
+                    if ui.button("⏹ Stop").clicked() {
+                        self.cancel.store(true, Ordering::Relaxed);
+                    }
+                    ui.spinner();
+                    ui.label(RichText::new(&self.phase).weak());
+                } else {
+                    let b = egui::Button::new(RichText::new("Translate").strong())
+                        .fill(accent());
+                    if ui.add_enabled(!self.input.trim().is_empty(), b)
+                        .on_hover_text("Ctrl+Enter")
+                        .clicked()
+                    {
+                        self.start_translation();
+                    }
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        let avail = ui.available_size();
+        let pane_h = (avail.y - 44.0).max(120.0);
+        let pane_w = (avail.x - 12.0) / 2.0;
+        ui.horizontal_top(|ui| {
+            // ---- left: input
+            ui.vertical(|ui| {
+                ui.set_width(pane_w);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("in").max_height(pane_h - 16.0).show(ui, |ui| {
+                        let te = egui::TextEdit::multiline(&mut self.input)
+                            .hint_text("Type, paste, or hold 🎤 and speak…")
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(((pane_h - 20.0) / 18.0) as usize)
+                            .frame(egui::Frame::NONE);
+                        let r = ui.add(te);
+                        if self.focus_input {
+                            r.request_focus();
+                            self.focus_input = false;
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    self.ui_mic(ui);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Clear").clicked() {
+                            self.input.clear();
+                            self.output.clear();
+                        }
+                        ui.label(RichText::new(format!("{} chars", self.input.chars().count())).weak().small());
+                    });
+                });
+            });
+            // ---- right: output
+            ui.vertical(|ui| {
+                ui.set_width(pane_w);
+                egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("out").max_height(pane_h - 16.0).stick_to_bottom(self.busy).show(ui, |ui| {
+                        let mut shown = self.output.as_str();
+                        let te = egui::TextEdit::multiline(&mut shown)
+                            .hint_text("Translation")
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(((pane_h - 20.0) / 18.0) as usize)
+                            .frame(egui::Frame::NONE);
+                        ui.add(te);
+                    });
+                });
+                ui.horizontal(|ui| {
+                    if let Some(e) = &self.error {
+                        ui.colored_label(Color32::from_rgb(230, 90, 90), format!("⚠ {e}"));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_enabled(!self.output.is_empty(), egui::Button::new("📋 Copy")).clicked() {
+                            ui.ctx().copy_text(self.output.clone());
+                        }
+                    });
+                });
+            });
+        });
+    }
+
+    fn ui_mic(&mut self, ui: &mut egui::Ui) {
+        if !self.cfg.voice_enabled {
+            return;
+        }
+        if !voice::is_installed() {
+            match &self.voice_dl {
+                Some(p) if !p.finished.load(Ordering::Relaxed) => {
+                    ui.add(egui::ProgressBar::new(p.fraction()).desired_width(180.0).text(p.label()));
+                }
+                Some(p) if p.error().is_some() => {
+                    ui.colored_label(Color32::LIGHT_RED, format!("Voice download failed: {}", p.error().unwrap()));
+                    if ui.small_button("Retry").clicked() {
+                        self.start_voice_install();
+                    }
+                }
+                _ => {
+                    if ui.button("🎤 Enable voice input (~1 GB)").on_hover_text("Downloads Canary 1B v2 + ONNX Runtime").clicked() {
+                        self.start_voice_install();
+                    }
+                }
+            }
+            return;
+        }
+        // Spoken language (Canary needs a hint).
+        egui::ComboBox::from_id_salt("vlang")
+            .width(52.0)
+            .selected_text(self.cfg.voice_lang.to_uppercase())
+            .show_ui(ui, |ui| {
+                for l in voice::VOICE_LANGS {
+                    if ui.selectable_value(&mut self.cfg.voice_lang, l.to_string(), format!("{} {}", l.to_uppercase(), lang::name(l))).changed() {
+                        self.cfg.save();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Language you speak");
+
+        let recording = self.recorder.is_some();
+        let transcribing = self.stt_rx.is_some();
+        let label = if recording {
+            let lvl = self.recorder.as_ref().map(|r| *r.level.lock().unwrap()).unwrap_or(0.0);
+            let bars = ((lvl * 40.0).min(8.0)) as usize;
+            format!("🔴 Listening {}", "■".repeat(bars.max(1)))
+        } else if transcribing {
+            "⏳ Transcribing…".to_string()
+        } else {
+            "🎤 Hold to talk".to_string()
+        };
+        let btn = egui::Button::new(label).fill(if recording { Color32::from_rgb(150, 40, 40) } else { ui.visuals().widgets.inactive.bg_fill });
+        let r = ui.add_enabled(!transcribing, btn);
+        let down = r.is_pointer_button_down_on();
+        if down && !recording && !transcribing {
+            if !self.transcriber.is_loaded() {
+                // warm up model while the user speaks
+                let t = self.transcriber.clone();
+                std::thread::spawn(move || {
+                    let _ = t.load();
+                });
+            }
+            let ctx = self.ctx.clone();
+            self.recorder = Some(Recorder::start(move || ctx.request_repaint()));
+        }
+        if !down && recording {
+            let rec = self.recorder.take().unwrap();
+            let (tx, rx) = channel();
+            self.stt_rx = Some(rx);
+            self.stt_started = Some(Instant::now());
+            let t = self.transcriber.clone();
+            let ctx = self.ctx.clone();
+            let lang = self.cfg.voice_lang.clone();
+            std::thread::spawn(move || {
+                let r = rec.stop().and_then(|s| {
+                    if s.len() < 16_000 / 4 {
+                        return Ok(String::new()); // < 250 ms, ignore
+                    }
+                    t.transcribe(&s, &lang)
+                });
+                let _ = tx.send(r);
+                ctx.request_repaint();
+            });
+        }
+        if self.stt_ms > 0 && !recording && !transcribing {
+            ui.label(RichText::new(format!("{} ms", self.stt_ms)).weak().small());
+        }
+    }
+
+    fn start_voice_install(&mut self) {
+        let p = Progress::new("Preparing voice…");
+        self.voice_dl = Some(p.clone());
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let p2 = p.clone();
+            let h = std::thread::spawn(move || voice::install(p2));
+            while !h.is_finished() {
+                ctx.request_repaint();
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    // ------------------------------------------------------------ UI: models
+
+    fn ui_models(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("Hardware");
+            match (&self.hw, &self.hw_rx) {
+                (_, Some(_)) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Measuring CPU, RAM and memory bandwidth…");
+                    });
+                }
+                (Some(h), None) => {
+                    egui::Grid::new("hw").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+                        ui.label("CPU");
+                        ui.label(format!("{} · {} cores / {} threads · {}", h.cpu, h.cores, h.threads, h.simd));
+                        ui.end_row();
+                        ui.label("RAM");
+                        ui.label(format!("{:.1} GB total · {:.1} GB free", h.ram_total_gb, h.ram_avail_gb));
+                        ui.end_row();
+                        ui.label("Memory bandwidth");
+                        ui.label(format!("{:.1} GB/s (decides CPU token speed)", h.bandwidth_gbs));
+                        ui.end_row();
+                        ui.label("GPU");
+                        ui.label(if h.gpus.is_empty() { "–".to_string() } else { h.gpus.join(", ") });
+                        ui.end_row();
+                    });
+                    if h.has_discrete_gpu() && self.cfg.engine_variant == EngineVariant::Cpu {
+                        ui.label(RichText::new("💡 Discrete GPU found – the Vulkan engine (Settings) may be faster.").color(accent()));
+                    }
+                    if ui.button("Re-run test").clicked() {
+                        self.run_hw_test();
+                    }
+                }
+                (None, None) => {
+                    if ui.button("🔍 Test this computer & suggest models").clicked() {
+                        self.run_hw_test();
+                    }
+                }
+            }
+
+            ui.add_space(10.0);
+            ui.heading("Suggested models (Hugging Face, GGUF)");
+            let recommended = self.hw.as_ref().and_then(|h| {
+                models::CATALOG
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| h.fits(m.size_gb) && h.estimate_tps(m.active_gb) >= 8.0)
+                    .map(|(i, _)| i)
+                    .last()
+                    // Slow machine: recommend the fastest model that fits.
+                    .or_else(|| {
+                        models::CATALOG
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, m)| h.fits(m.size_gb))
+                            .max_by(|a, b| h.estimate_tps(a.1.active_gb).total_cmp(&h.estimate_tps(b.1.active_gb)))
+                            .map(|(i, _)| i)
+                    })
+            });
+            egui::Grid::new("catalog").num_columns(5).striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.strong("Model");
+                ui.strong("Size");
+                ui.strong("Est. speed");
+                ui.strong("");
+                ui.strong("");
+                ui.end_row();
+                for (i, m) in models::CATALOG.iter().enumerate() {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(m.name).strong());
+                            if recommended == Some(i) {
+                                ui.label(RichText::new(" Recommended ").background_color(accent()).color(Color32::WHITE).small());
+                            }
+                        });
+                        ui.label(RichText::new(m.note).weak().small());
+                    });
+                    ui.label(format!("{:.1} GB", m.size_gb));
+                    match &self.hw {
+                        Some(h) if !h.fits(m.size_gb) => {
+                            ui.colored_label(Color32::LIGHT_RED, "not enough RAM");
+                        }
+                        Some(h) => {
+                            ui.label(format!("~{:.0} tk/s", h.estimate_tps(m.active_gb)));
+                        }
+                        None => {
+                            ui.label("–");
+                        }
+                    }
+                    ui.label(RichText::new(m.repo).weak().small());
+                    let downloading = self.downloads.iter().any(|(r, _)| r == m.repo);
+                    if let Some(f) = models::is_downloaded(m.repo, m.pattern) {
+                        if self.cfg.local_model == f {
+                            ui.label("✔ in use");
+                        } else if ui.button("Use").clicked() {
+                            self.cfg.local_model = f;
+                            self.cfg.backend = Backend::Local;
+                            self.save();
+                        }
+                    } else if downloading {
+                        ui.label("downloading…");
+                    } else if ui.button("⬇ Download").clicked() {
+                        self.start_model_download(m.repo.to_string(), m.pattern.to_string());
+                    }
+                    ui.end_row();
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Custom HF repo:");
+                ui.add(egui::TextEdit::singleline(&mut self.custom_repo).hint_text("owner/Model-GGUF").desired_width(260.0));
+                ui.label("file contains:");
+                ui.add(egui::TextEdit::singleline(&mut self.custom_pattern).desired_width(80.0));
+                if ui.add_enabled(self.custom_repo.contains('/'), egui::Button::new("⬇ Download")).clicked() {
+                    self.start_model_download(self.custom_repo.trim().to_string(), self.custom_pattern.trim().to_string());
+                }
+            });
+
+            // Active downloads
+            if !self.downloads.is_empty() {
+                ui.add_space(8.0);
+                ui.heading("Downloads");
+                let mut remove = None;
+                for (i, (repo, p)) in self.downloads.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if let Some(e) = p.error() {
+                            ui.colored_label(Color32::LIGHT_RED, format!("{repo}: {e}"));
+                            if ui.small_button("✖").clicked() {
+                                remove = Some(i);
+                            }
+                        } else {
+                            let done = p.done.load(Ordering::Relaxed);
+                            let total = p.total.load(Ordering::Relaxed);
+                            ui.add(egui::ProgressBar::new(p.fraction()).desired_width(320.0).text(format!(
+                                "{} · {} / {}",
+                                p.label(),
+                                human_bytes(done),
+                                human_bytes(total)
+                            )));
+                            if ui.small_button("Cancel").clicked() {
+                                p.cancel.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                }
+                if let Some(i) = remove {
+                    self.downloads.remove(i);
+                }
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.heading("Downloaded models");
+                if ui.small_button("⟳").clicked() {
+                    self.local = models::local_models();
+                }
+                if ui.small_button("📂 Open folder").clicked() {
+                    open_path(&crate::config::models_dir());
+                }
+            });
+            if self.local.is_empty() {
+                ui.label(RichText::new("No models yet.").weak());
+            }
+            let mut delete = None;
+            egui::Grid::new("local").num_columns(3).striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
+                let local: Vec<(String, u64)> = self.local.iter().map(|m| (m.file.clone(), m.size)).collect();
+                for (file, size) in &local {
+                    let m = models::LocalModel { file: file.clone(), path: Default::default(), size: *size };
+                    let active = self.cfg.local_model == m.file;
+                    ui.label(if active { RichText::new(format!("▶ {}", m.file)).strong() } else { RichText::new(&m.file) });
+                    ui.label(human_bytes(m.size));
+                    ui.horizontal(|ui| {
+                        if !active && ui.button("Use").clicked() {
+                            self.cfg.local_model = m.file.clone();
+                            self.cfg.backend = Backend::Local;
+                            self.save();
+                        }
+                        if self.confirm_delete.as_deref() == Some(&m.file) {
+                            if ui.button(RichText::new("Really delete?").color(Color32::LIGHT_RED)).clicked() {
+                                delete = Some(m.file.clone());
+                            }
+                            if ui.button("No").clicked() {
+                                self.confirm_delete = None;
+                            }
+                        } else if ui.button("🗑 Delete").clicked() {
+                            self.confirm_delete = Some(m.file.clone());
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+            if let Some(f) = delete {
+                if self.cfg.local_model == f {
+                    self.engine.stop();
+                    self.cfg.local_model.clear();
+                    self.save();
+                }
+                models::delete_model(&f);
+                self.confirm_delete = None;
+                self.local = models::local_models();
+            }
+        });
+    }
+
+    fn run_hw_test(&mut self) {
+        let (tx, rx) = channel();
+        self.hw_rx = Some(rx);
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(hw::probe());
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_model_download(&mut self, repo: String, pattern: String) {
+        let p = Progress::new("Starting…");
+        self.downloads.push((repo.clone(), p.clone()));
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let p2 = p.clone();
+            let h = std::thread::spawn(move || models::download_model(repo, pattern, p2));
+            while !h.is_finished() {
+                ctx.request_repaint();
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    // ------------------------------------------------------------ UI: settings
+
+    fn ui_settings(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("Translation engine");
+            ui.horizontal(|ui| {
+                changed |= ui.radio_value(&mut self.cfg.backend, Backend::Local, "Own engine (llama.cpp, runs locally)").changed();
+                changed |= ui.radio_value(&mut self.cfg.backend, Backend::Api, "API endpoint (Ollama, LM Studio, OpenAI-compatible)").changed();
+            });
+            ui.add_space(4.0);
+            match self.cfg.backend {
+                Backend::Api => {
+                    egui::Grid::new("api").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                        ui.label("Base URL");
+                        changed |= ui.add(egui::TextEdit::singleline(&mut self.cfg.api_url).desired_width(360.0)).changed();
+                        ui.end_row();
+                        ui.label("API key");
+                        changed |= ui.add(egui::TextEdit::singleline(&mut self.cfg.api_key).password(true).hint_text("optional").desired_width(360.0)).changed();
+                        ui.end_row();
+                        ui.label("Model");
+                        ui.horizontal(|ui| {
+                            changed |= ui.add(egui::TextEdit::singleline(&mut self.cfg.api_model).desired_width(240.0)).changed();
+                            if ui.button("Fetch list").clicked() {
+                                let (u, k, slot, ctx) = (self.cfg.api_url.clone(), self.cfg.api_key.clone(), self.api_models.clone(), self.ctx.clone());
+                                std::thread::spawn(move || {
+                                    *slot.lock().unwrap() = llm::list_models(&u, &k).map_err(|e| e.to_string());
+                                    ctx.request_repaint();
+                                });
+                            }
+                        });
+                        ui.end_row();
+                    });
+                    let list = self.api_models.lock().unwrap().clone();
+                    match list {
+                        Ok(v) if !v.is_empty() => {
+                            ui.horizontal_wrapped(|ui| {
+                                for m in v {
+                                    if ui.selectable_label(self.cfg.api_model == m, &m).clicked() {
+                                        self.cfg.api_model = m;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            ui.colored_label(Color32::LIGHT_RED, e);
+                        }
+                        _ => {}
+                    }
+                    ui.label(RichText::new("Presets: Ollama http://localhost:11434/v1 · LM Studio http://localhost:1234/v1").weak().small());
+                }
+                Backend::Local => {
+                    egui::Grid::new("local_eng").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                        ui.label("Engine build");
+                        ui.horizontal(|ui| {
+                            changed |= ui.radio_value(&mut self.cfg.engine_variant, EngineVariant::Cpu, "CPU").changed();
+                            changed |= ui.radio_value(&mut self.cfg.engine_variant, EngineVariant::Vulkan, "Vulkan (GPU)").changed();
+                        });
+                        ui.end_row();
+
+                        ui.label("llama.cpp");
+                        ui.horizontal(|ui| {
+                            let v = self.cfg.engine_variant;
+                            match &self.engine_dl {
+                                Some(p) if !p.finished.load(Ordering::Relaxed) => {
+                                    ui.add(egui::ProgressBar::new(p.fraction()).desired_width(260.0).text(p.label()));
+                                }
+                                _ => {
+                                    match engine::installed_version(v) {
+                                        Some(ver) => ui.label(format!("✔ installed ({ver})")),
+                                        None => ui.colored_label(Color32::LIGHT_RED, "not installed"),
+                                    };
+                                    let txt = if engine::installed_version(v).is_some() { "Update" } else { "⬇ Install engine" };
+                                    if ui.button(txt).clicked() {
+                                        self.engine.stop();
+                                        let p = Progress::new("Starting…");
+                                        self.engine_dl = Some(p.clone());
+                                        let ctx = self.ctx.clone();
+                                        std::thread::spawn(move || {
+                                            let p2 = p.clone();
+                                            let h = std::thread::spawn(move || engine::install(v, p2));
+                                            while !h.is_finished() {
+                                                ctx.request_repaint();
+                                                std::thread::sleep(Duration::from_millis(250));
+                                            }
+                                            ctx.request_repaint();
+                                        });
+                                    }
+                                    if let Some(e) = self.engine_dl.as_ref().and_then(|p| p.error()) {
+                                        ui.colored_label(Color32::LIGHT_RED, e);
+                                    }
+                                }
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Model");
+                        egui::ComboBox::from_id_salt("lm")
+                            .width(360.0)
+                            .selected_text(if self.cfg.local_model.is_empty() { "— choose in Models tab —" } else { &self.cfg.local_model })
+                            .show_ui(ui, |ui| {
+                                for m in &self.local {
+                                    changed |= ui.selectable_value(&mut self.cfg.local_model, m.file.clone(), &m.file).changed();
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Context size");
+                        changed |= ui.add(egui::Slider::new(&mut self.cfg.ctx_size, 2048..=32768).step_by(1024.0)).changed();
+                        ui.end_row();
+                        ui.label("CPU threads");
+                        changed |= ui.add(egui::Slider::new(&mut self.cfg.threads, 0..=64).text("0 = auto")).changed();
+                        ui.end_row();
+                        ui.label("Keep model in RAM");
+                        ui.horizontal(|ui| {
+                            changed |= ui.add(egui::Slider::new(&mut self.cfg.keep_alive_min, 0..=240).suffix(" min")).changed();
+                            ui.label(RichText::new("0 = until app exits").weak().small());
+                        });
+                        ui.end_row();
+                        ui.label("On exit");
+                        changed |= ui.checkbox(&mut self.cfg.unload_on_exit, "Unload model (stop engine) when Txyne quits").changed();
+                        ui.end_row();
+                        ui.label("Port");
+                        changed |= ui.add(egui::DragValue::new(&mut self.cfg.port).range(1024..=65535)).changed();
+                        ui.end_row();
+                    });
+                    ui.horizontal(|ui| {
+                        match self.engine.state() {
+                            EngineState::Ready(_) | EngineState::Loading(_) => {
+                                if ui.button("⏏ Unload model now").clicked() {
+                                    self.engine.stop();
+                                }
+                            }
+                            _ => {
+                                if ui.button("▶ Load model now").clicked() {
+                                    let (e, c) = (self.engine.clone(), self.cfg.clone());
+                                    let ctx = self.ctx.clone();
+                                    std::thread::spawn(move || {
+                                        let _ = e.ensure_running(&c);
+                                        ctx.request_repaint();
+                                    });
+                                }
+                            }
+                        }
+                        if ui.button("📂 Data folder").clicked() {
+                            open_path(&crate::config::data_dir());
+                        }
+                    });
+                }
+            }
+
+            ui.add_space(10.0);
+            ui.heading("Generation");
+            egui::Grid::new("gen").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.label("Temperature");
+                changed |= ui.add(egui::Slider::new(&mut self.cfg.temperature, 0.0..=1.5).step_by(0.05)).changed();
+                ui.end_row();
+                ui.label("System prompt");
+                ui.vertical(|ui| {
+                    changed |= ui.add(egui::TextEdit::multiline(&mut self.cfg.system_prompt).desired_width(520.0).desired_rows(5)).changed();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Placeholders: {source} {target}").weak().small());
+                        if ui.small_button("Reset").clicked() {
+                            self.cfg.system_prompt = DEFAULT_PROMPT.into();
+                            changed = true;
+                        }
+                    });
+                });
+                ui.end_row();
+            });
+
+            ui.add_space(10.0);
+            ui.heading("Languages");
+            ui.horizontal(|ui| {
+                ui.label("Smart pair: text in");
+                changed |= code_combo(ui, "prim", &mut self.cfg.primary_lang);
+                ui.label("translate to");
+                changed |= code_combo(ui, "sec", &mut self.cfg.secondary_lang);
+                ui.label("(anything else goes to the primary language)");
+            });
+
+            ui.add_space(10.0);
+            ui.heading("Hotkey & behaviour");
+            ui.horizontal(|ui| {
+                ui.label("Global hotkey");
+                ui.add(egui::TextEdit::singleline(&mut self.hotkey_edit).desired_width(160.0));
+                if ui.button("Apply").clicked() {
+                    self.cfg.hotkey = self.hotkey_edit.trim().to_string();
+                    self.apply_hotkey();
+                    changed = true;
+                }
+                ui.label(RichText::new(&self.hotkey_msg).weak().small());
+            });
+            ui.label(RichText::new("Format e.g. Ctrl+Alt+T, Ctrl+Shift+Space, Alt+F1").weak().small());
+            changed |= ui.checkbox(&mut self.cfg.capture_selection, "Hotkey takes the text selected in the active app").changed();
+            changed |= ui.checkbox(&mut self.cfg.auto_translate_on_hotkey, "…and translates it immediately").changed();
+            changed |= ui.checkbox(&mut self.cfg.notify_on_done, "Notification bubble when a translation is done").changed();
+            ui.indent("nb", |ui| {
+                changed |= ui.checkbox(&mut self.cfg.notify_only_background, "only when Txyne is in the background").changed();
+            });
+            changed |= ui.checkbox(&mut self.cfg.start_hidden, "Start hidden in tray").changed();
+
+            ui.add_space(10.0);
+            ui.heading("Voice input");
+            changed |= ui.checkbox(&mut self.cfg.voice_enabled, "Enable push-to-talk (Canary 1B v2, runs on CPU)").changed();
+            ui.horizontal(|ui| {
+                changed |= ui.checkbox(&mut self.cfg.voice_preload, "Load voice model at startup (~1.5 GB RAM, instant first use)").changed();
+                if self.transcriber.is_loaded() && ui.small_button("Unload now").clicked() {
+                    self.transcriber.unload();
+                }
+            });
+            ui.label(RichText::new(if voice::is_installed() { "✔ voice model installed" } else { "voice model not installed (download from the 🎤 button)" }).weak().small());
+        });
+        if changed {
+            self.save();
+        }
+    }
+
+    // ------------------------------------------------------------ status bar
+
+    fn ui_status(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            match self.cfg.backend {
+                Backend::Local => {
+                    let (dot, st) = match self.engine.state() {
+                        EngineState::Ready(_) => (Color32::from_rgb(80, 200, 120), "ready"),
+                        EngineState::Loading(_) => (Color32::from_rgb(230, 180, 60), "loading"),
+                        EngineState::Stopped => (Color32::GRAY, "unloaded"),
+                        EngineState::Error(_) => (Color32::from_rgb(230, 90, 90), "error"),
+                    };
+                    ui.label(RichText::new("•").color(dot).size(22.0));
+                    let model = if self.cfg.local_model.is_empty() { "no model" } else { self.cfg.local_model.as_str() };
+                    ui.label(format!("llama.cpp {} · {model} · {st}", self.cfg.engine_variant.label()));
+                    if let EngineState::Error(e) = self.engine.state() {
+                        ui.label(RichText::new("⚠").color(Color32::LIGHT_RED)).on_hover_text(e);
+                    }
+                }
+                Backend::Api => {
+                    ui.label(RichText::new("•").color(Color32::from_rgb(90, 160, 240)).size(22.0));
+                    let model = if self.cfg.api_model.is_empty() { "(default)" } else { self.cfg.api_model.as_str() };
+                    ui.label(format!("API {} · {model}", self.cfg.api_url));
+                }
+            }
+            ui.separator();
+            if self.last_tps > 0.0 {
+                ui.label(format!("{:.1} tk/s", self.last_tps)).on_hover_text(format!("{} tokens last translation", self.last_tokens));
+            } else {
+                ui.label("– tk/s");
+            }
+            ui.separator();
+            let mut ram = format!("RAM app {}", human_bytes(self.ram_app));
+            if self.ram_engine > 0 {
+                ram.push_str(&format!(" · engine {}", human_bytes(self.ram_engine)));
+            }
+            ui.label(ram);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(&self.cfg.hotkey).weak().small());
+            });
+        });
+    }
+}
+
+impl eframe::App for TxyneApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_events();
+        self.poll_translation();
+        self.poll_misc();
+        self.refresh_resources();
+
+        // Close button → hide to tray (Quit is in the tray menu).
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            platform::hide_window();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        // Periodic refresh for status bar / keep-alive.
+        ctx.request_repaint_after(Duration::from_secs(2));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        // Shortcuts
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)) {
+            self.start_translation();
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            platform::hide_window();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        egui::Panel::top("tabs").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Txyne").strong().size(18.0).color(accent()));
+                ui.add_space(12.0);
+                ui.selectable_value(&mut self.tab, Tab::Translate, "Translate");
+                ui.selectable_value(&mut self.tab, Tab::Models, "Models");
+                ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
+            });
+            ui.add_space(2.0);
+        });
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.add_space(2.0);
+            self.ui_status(ui);
+            ui.add_space(2.0);
+        });
+        egui::CentralPanel::default().show(ui, |ui| match self.tab {
+            Tab::Translate => self.ui_translate(ui),
+            Tab::Models => self.ui_models(ui),
+            Tab::Settings => self.ui_settings(ui),
+        });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.cfg.save();
+        self.engine.shutdown(&self.cfg);
+    }
+}
+
+// ------------------------------------------------------------ helpers
+
+fn accent() -> Color32 {
+    Color32::from_rgb(124, 92, 255)
+}
+
+fn lang_combo(ui: &mut egui::Ui, id: &str, value: &mut String, auto_label: &str) {
+    let text = if value == "auto" { auto_label.to_string() } else { lang::name(value).to_string() };
+    egui::ComboBox::from_id_salt(id).width(170.0).selected_text(text).show_ui(ui, |ui| {
+        ui.selectable_value(value, "auto".to_string(), auto_label);
+        ui.separator();
+        for l in lang::LANGUAGES {
+            ui.selectable_value(value, l.code.to_string(), l.name);
+        }
+    });
+}
+
+fn code_combo(ui: &mut egui::Ui, id: &str, value: &mut String) -> bool {
+    let mut changed = false;
+    egui::ComboBox::from_id_salt(id).width(120.0).selected_text(lang::name(value)).show_ui(ui, |ui| {
+        for l in lang::LANGUAGES {
+            changed |= ui.selectable_value(value, l.code.to_string(), l.name).changed();
+        }
+    });
+    changed
+}
+
+fn open_path(p: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer").arg(p).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+    }
+}
+
+fn setup_style(ctx: &egui::Context) {
+    // Prefer Segoe UI on Windows (full diacritics, native look); egui fonts stay as fallback (emoji).
+    let mut fonts = egui::FontDefinitions::default();
+    for (name, path) in [
+        ("segoe", "C:\\Windows\\Fonts\\segoeui.ttf"),
+        ("segoe_symbol", "C:\\Windows\\Fonts\\seguisym.ttf"),
+    ] {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
+            let fam = fonts.families.entry(egui::FontFamily::Proportional).or_default();
+            // Segoe UI first, Segoe UI Symbol right after it; egui's emoji fonts remain the last resort.
+            let pos = if name == "segoe" { 0 } else { 1.min(fam.len()) };
+            fam.insert(pos, name.into());
+        }
+    }
+    ctx.set_fonts(fonts);
+    ctx.global_style_mut(|s| {
+        s.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        s.spacing.button_padding = egui::vec2(10.0, 5.0);
+        for (ts, size) in [
+            (egui::TextStyle::Body, 15.0),
+            (egui::TextStyle::Button, 14.5),
+            (egui::TextStyle::Heading, 18.0),
+            (egui::TextStyle::Small, 12.0),
+            (egui::TextStyle::Monospace, 14.0),
+        ] {
+            if let Some(f) = s.text_styles.get_mut(&ts) {
+                f.size = size;
+            }
+        }
+        s.visuals.selection.bg_fill = accent();
+    });
+}
+
+fn icon_rgba(size: u32) -> Vec<u8> {
+    // Rounded purple square with a white "T".
+    let mut v = vec![0u8; (size * size * 4) as usize];
+    let s = size as f32;
+    let r = s * 0.22;
+    for y in 0..size {
+        for x in 0..size {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let dx = (r - fx).max(fx - (s - r)).max(0.0);
+            let dy = (r - fy).max(fy - (s - r)).max(0.0);
+            let inside = (dx * dx + dy * dy).sqrt() <= r;
+            if !inside {
+                continue;
+            }
+            let t = fy / s;
+            let (mut cr, mut cg, mut cb) = (
+                (140.0 - 40.0 * t) as u8,
+                (100.0 - 30.0 * t) as u8,
+                255u8,
+            );
+            let bar = fy > s * 0.22 && fy < s * 0.36 && fx > s * 0.2 && fx < s * 0.8;
+            let stem = fx > s * 0.42 && fx < s * 0.58 && fy >= s * 0.22 && fy < s * 0.8;
+            if bar || stem {
+                (cr, cg, cb) = (255, 255, 255);
+            }
+            let i = ((y * size + x) * 4) as usize;
+            v[i..i + 4].copy_from_slice(&[cr, cg, cb, 255]);
+        }
+    }
+    v
+}
+
+pub fn window_icon() -> egui::IconData {
+    egui::IconData { rgba: icon_rgba(64), width: 64, height: 64 }
+}
+
+fn build_tray(tx: Sender<AppEvent>, ctx: egui::Context) -> Option<tray_icon::TrayIcon> {
+    // Windows-only target; on other OSes tray-icon would need a GTK main loop.
+    if !cfg!(windows) {
+        return None;
+    }
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    let menu = Menu::new();
+    let show = MenuItem::new("Show Txyne", true, None);
+    let quit = MenuItem::new("Quit", true, None);
+    let _ = menu.append(&show);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&quit);
+    let (show_id, quit_id) = (show.id().clone(), quit.id().clone());
+    {
+        let tx = tx.clone();
+        let ctx = ctx.clone();
+        MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
+            if e.id == show_id {
+                let _ = tx.send(AppEvent::Show);
+                platform::show_window();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            } else if e.id == quit_id {
+                let _ = tx.send(AppEvent::Quit);
+            }
+            ctx.request_repaint();
+        })));
+    }
+    {
+        let ctx = ctx.clone();
+        TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                let _ = tx.send(AppEvent::Show);
+                platform::show_window();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.request_repaint();
+            }
+        }));
+    }
+    let icon = tray_icon::Icon::from_rgba(icon_rgba(32), 32, 32).ok()?;
+    TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip("Txyne – local translator")
+        .with_icon(icon)
+        .build()
+        .ok()
+}
