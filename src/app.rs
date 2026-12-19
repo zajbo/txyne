@@ -1266,6 +1266,12 @@ impl eframe::App for TxyneApp {
             platform::hide_window();
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
+        // Minimize → hide to tray as well (restore via tray icon or hotkey).
+        if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) && !self.quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            platform::hide_window();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
         // Periodic refresh for status bar / keep-alive.
         ctx.request_repaint_after(Duration::from_secs(2));
     }
