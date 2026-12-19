@@ -1,67 +1,10 @@
-//! Curated GGUF catalog, Hugging Face lookup and local model management.
+//! Hugging Face lookup and local model management.
 
 use crate::config::models_dir;
 use crate::download::{self, Progress};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-
-#[derive(Clone)]
-pub struct CatalogEntry {
-    pub name: &'static str,
-    pub repo: &'static str,
-    /// Substring that selects the file in the repo (quantisation).
-    pub pattern: &'static str,
-    /// Approximate file size, GB.
-    pub size_gb: f64,
-    /// GB read per generated token (≈ size for dense, active experts for MoE).
-    pub active_gb: f64,
-    pub note: &'static str,
-}
-
-/// Ordered from smallest to highest quality.
-pub const CATALOG: &[CatalogEntry] = &[
-    CatalogEntry {
-        name: "Qwen3 4B Instruct 2507",
-        repo: "unsloth/Qwen3-4B-Instruct-2507-GGUF",
-        pattern: "Q4_K_M",
-        size_gb: 2.5,
-        active_gb: 2.5,
-        note: "Small and fast, 100+ languages",
-    },
-    CatalogEntry {
-        name: "Gemma 3 4B Instruct",
-        repo: "unsloth/gemma-3-4b-it-GGUF",
-        pattern: "Q4_K_M",
-        size_gb: 2.5,
-        active_gb: 2.5,
-        note: "Small, strong in European languages",
-    },
-    CatalogEntry {
-        name: "Gemma 3 12B Instruct",
-        repo: "unsloth/gemma-3-12b-it-GGUF",
-        pattern: "Q4_K_M",
-        size_gb: 7.3,
-        active_gb: 7.3,
-        note: "Very good CZ/SK/DE quality, medium speed",
-    },
-    CatalogEntry {
-        name: "Qwen3 30B-A3B Instruct 2507 (MoE)",
-        repo: "unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF",
-        pattern: "Q4_K_M",
-        size_gb: 18.6,
-        active_gb: 2.0,
-        note: "Big-model quality at small-model speed on CPU (needs RAM)",
-    },
-    CatalogEntry {
-        name: "Gemma 3 27B Instruct",
-        repo: "unsloth/gemma-3-27b-it-GGUF",
-        pattern: "Q4_K_M",
-        size_gb: 16.5,
-        active_gb: 16.5,
-        note: "Top quality, slow on CPU",
-    },
-];
 
 /// Files in a HF repo matching `pattern` (*.gguf, no mmproj). Returns (path, size).
 pub fn hf_resolve(repo: &str, pattern: &str) -> anyhow::Result<Vec<(String, u64)>> {

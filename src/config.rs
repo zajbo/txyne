@@ -49,6 +49,7 @@ pub struct Config {
     pub notify_on_done: bool,
     pub start_hidden: bool,
     pub hide_on_minimize: bool,
+    pub close_to_tray: bool,
     /// Smart pair: text in `primary_lang` (or close relatives) goes to `secondary_lang`,
     /// anything else goes to `primary_lang`. Codes are ISO 639-1.
     pub primary_lang: String,
@@ -95,6 +96,7 @@ impl Default for Config {
             notify_on_done: true,
             start_hidden: false,
             hide_on_minimize: false,
+            close_to_tray: false,
             primary_lang: "cs".into(),
             secondary_lang: "en".into(),
             backend: Backend::Local,

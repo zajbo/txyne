@@ -25,5 +25,10 @@ fn main() -> eframe::Result<()> {
             .with_icon(app::window_icon()),
         ..Default::default()
     };
-    eframe::run_native("Txyne", options, Box::new(|cc| Ok(Box::new(app::TxyneApp::new(cc)))))
+    let r = eframe::run_native("Txyne", options, Box::new(|cc| Ok(Box::new(app::TxyneApp::new(cc)))));
+    // Make sure no helper thread (tray, hotkey, downloads) keeps the process alive after the window closes.
+    if r.is_ok() {
+        std::process::exit(0);
+    }
+    r
 }

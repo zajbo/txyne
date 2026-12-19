@@ -483,6 +483,7 @@ impl TxyneApp {
             if let Ok(h) = rx.try_recv() {
                 self.hw = Some(h);
                 self.hw_rx = None;
+                self.start_online_search();
             }
         }
         if let Some(rx) = &self.stt_rx {
@@ -797,14 +798,7 @@ impl TxyneApp {
                     ui.label("Searching Hugging Face…");
                 });
             } else if ui.button("🔎 Find best models online").clicked() {
-                let hw = self.hw.clone().unwrap();
-                let (tx, rx) = channel();
-                self.online_rx = Some(rx);
-                let ctx = self.ctx.clone();
-                std::thread::spawn(move || {
-                    let _ = tx.send(models::search_online(&hw).map_err(|e| e.to_string()));
-                    ctx.request_repaint();
-                });
+                self.start_online_search();
             }
             match self.online.clone() {
                 Some(Err(e)) => {
@@ -817,6 +811,7 @@ impl TxyneApp {
                     egui::Grid::new("online").num_columns(4).striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
                         for s in &v {
                             ui.vertical(|ui| {
+                                ui.set_min_width(340.0);
                                 ui.label(RichText::new(&s.repo).strong());
                                 ui.label(RichText::new(format!("{:.1}B params · ⬇ {} · ♥ {}", s.params_b, s.downloads, s.likes)).weak().small());
                             });
@@ -846,72 +841,6 @@ impl TxyneApp {
                 None => {}
             }
 
-            ui.add_space(10.0);
-            ui.heading("Suggested models (Hugging Face, GGUF)");
-            let recommended = self.hw.as_ref().and_then(|h| {
-                models::CATALOG
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, m)| h.fits(m.size_gb) && h.estimate_tps(m.active_gb) >= 8.0)
-                    .map(|(i, _)| i)
-                    .last()
-                    // Slow machine: recommend the fastest model that fits.
-                    .or_else(|| {
-                        models::CATALOG
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, m)| h.fits(m.size_gb))
-                            .max_by(|a, b| h.estimate_tps(a.1.active_gb).total_cmp(&h.estimate_tps(b.1.active_gb)))
-                            .map(|(i, _)| i)
-                    })
-            });
-            egui::Grid::new("catalog").num_columns(5).striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
-                ui.strong("Model");
-                ui.strong("Size");
-                ui.strong("Est. speed");
-                ui.strong("");
-                ui.strong("");
-                ui.end_row();
-                for (i, m) in models::CATALOG.iter().enumerate() {
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(m.name).strong());
-                            if recommended == Some(i) {
-                                ui.label(RichText::new(" Recommended ").background_color(accent()).color(Color32::WHITE).small());
-                            }
-                        });
-                        ui.label(RichText::new(m.note).weak().small());
-                    });
-                    ui.label(format!("{:.1} GB", m.size_gb));
-                    match &self.hw {
-                        Some(h) if !h.fits(m.size_gb) => {
-                            ui.colored_label(Color32::LIGHT_RED, "not enough RAM");
-                        }
-                        Some(h) => {
-                            ui.label(format!("~{:.0} tk/s", h.estimate_tps(m.active_gb)));
-                        }
-                        None => {
-                            ui.label("–");
-                        }
-                    }
-                    ui.label(RichText::new(m.repo).weak().small());
-                    let downloading = self.downloads.iter().any(|(r, _)| r == m.repo);
-                    if let Some(f) = models::is_downloaded(m.repo, m.pattern) {
-                        if self.cfg.local_model == f {
-                            ui.label("✔ in use");
-                        } else if ui.button("Use").clicked() {
-                            self.cfg.local_model = f;
-                            self.cfg.backend = Backend::Local;
-                            self.save();
-                        }
-                    } else if downloading {
-                        ui.label("downloading…");
-                    } else if ui.button("⬇ Download").clicked() {
-                        self.start_model_download(m.repo.to_string(), m.pattern.to_string());
-                    }
-                    ui.end_row();
-                }
-            });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label("Custom HF repo:");
@@ -1006,6 +935,17 @@ impl TxyneApp {
                 self.confirm_delete = None;
                 self.local = models::local_models();
             }
+        });
+    }
+
+    fn start_online_search(&mut self) {
+        let Some(hw) = self.hw.clone() else { return };
+        let (tx, rx) = channel();
+        self.online_rx = Some(rx);
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(models::search_online(&hw).map_err(|e| e.to_string()));
+            ctx.request_repaint();
         });
     }
 
@@ -1260,6 +1200,7 @@ impl TxyneApp {
                 changed |= ui.checkbox(&mut self.cfg.notify_only_background, "only when Txyne is in the background").changed();
             });
             changed |= ui.checkbox(&mut self.cfg.start_hidden, "Start hidden in tray").changed();
+            changed |= ui.checkbox(&mut self.cfg.close_to_tray, "Close button hides to tray (otherwise it quits and frees RAM)").changed();
             changed |= ui.checkbox(&mut self.cfg.hide_on_minimize, "Hide to system tray when minimized").changed();
 
             ui.add_space(10.0);
@@ -1353,7 +1294,7 @@ impl eframe::App for TxyneApp {
         });
 
         // Close button → hide to tray (Quit is in the tray menu).
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.cfg.close_to_tray {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             platform::hide_window();
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
