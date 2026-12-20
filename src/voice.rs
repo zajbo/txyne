@@ -11,7 +11,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
-use transcribe_rs::onnx::canary::{CanaryModel, CanaryParams};
 use transcribe_rs::onnx::parakeet::ParakeetModel;
 use transcribe_rs::onnx::Quantization;
 use transcribe_rs::{SpeechModel, TranscribeOptions};
@@ -305,7 +304,7 @@ impl Transcriber {
             let r = init_ort().and_then(|_| -> anyhow::Result<Model> {
                 let q = Quantization::Int8; // falls back to fp32 files when no int8 exist
                 Ok(match detect_arch(&dir) {
-                    Some(Arch::Canary) => Model::Canary(CanaryModel::load(&dir, &q).map_err(|e| anyhow::anyhow!("load voice model: {e}"))?),
+                    Some(Arch::Canary) => Model::Canary(crate::canary::Canary::load(&dir).map_err(|e| anyhow::anyhow!("load voice model: {e}"))?),
                     Some(Arch::Parakeet) => Model::Parakeet(ParakeetModel::load(&dir, &q).map_err(|e| anyhow::anyhow!("load voice model: {e}"))?),
                     None => anyhow::bail!("voice model {spec} is incomplete – download it again"),
                 })
@@ -333,22 +332,7 @@ impl Transcriber {
                 .transcribe(samples, &TranscribeOptions { language: Some(lang.to_string()), ..Default::default() })
                 .map_err(err)?
                 .text,
-            Model::Canary(c) => {
-                let params = CanaryParams { language: Some(lang.to_string()), ..Default::default() };
-                let t = c.transcribe_with(samples, &params).map_err(err)?.text;
-                if !t.trim().is_empty() {
-                    t
-                } else {
-                    // Canary sometimes stops right away on audio that starts/ends abruptly, and its
-                    // number normalisation (ITN) can swallow short phrases. Retry once with
-                    // half a second of silence around the speech and without ITN.
-                    let mut padded = vec![0.0f32; 8_000];
-                    padded.extend_from_slice(samples);
-                    padded.extend(std::iter::repeat_n(0.0f32, 8_000));
-                    let params = CanaryParams { use_itn: false, ..params };
-                    c.transcribe_with(&padded, &params).map_err(err)?.text
-                }
-            }
+            Model::Canary(c) => c.transcribe(samples, lang)?,
         };
         Ok(text.trim().to_string())
     }
@@ -356,7 +340,7 @@ impl Transcriber {
 
 /// A loaded speech model.
 enum Model {
-    Canary(CanaryModel),
+    Canary(crate::canary::Canary),
     Parakeet(ParakeetModel),
 }
 

@@ -3,6 +3,7 @@
 
 mod app;
 mod brand;
+mod canary;
 mod config;
 mod download;
 mod engine;
