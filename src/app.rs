@@ -680,7 +680,7 @@ impl TxyneApp {
                 });
                 ui.horizontal(|ui| {
                     if let Some(e) = &self.error {
-                        ui.colored_label(Color32::from_rgb(230, 90, 90), format!("⚠ {e}"));
+                        err_label(ui, format!("⚠ {e}"));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add_enabled(!self.output.is_empty(), egui::Button::new("📋 Copy")).clicked() {
@@ -699,10 +699,10 @@ impl TxyneApp {
         if !voice::is_installed(&self.cfg.voice_model) {
             match &self.voice_dl {
                 Some(p) if !p.finished.load(Ordering::Relaxed) => {
-                    ui.add(egui::ProgressBar::new(p.fraction()).desired_width(180.0).text(p.label()));
+                    bar(ui, p.fraction(), 180.0, p.label());
                 }
                 Some(p) if p.error().is_some() => {
-                    ui.colored_label(Color32::LIGHT_RED, format!("Voice download failed: {}", p.error().unwrap()));
+                    err_label(ui, format!("Voice download failed: {}", p.error().unwrap()));
                     if ui.small_button("Retry").clicked() {
                         self.start_voice_install();
                     }
@@ -871,7 +871,7 @@ impl TxyneApp {
             }
             match self.online.clone() {
                 Some(Err(e)) => {
-                    ui.colored_label(Color32::LIGHT_RED, e);
+                    err_label(ui, e);
                 }
                 Some(Ok(v)) if v.is_empty() => {
                     ui.label("Nothing suitable found.");
@@ -916,6 +916,7 @@ impl TxyneApp {
             let parsed = models::parse_hf_input(&self.custom_repo);
             ui.horizontal(|ui| {
                 let r = ui.add(egui::TextEdit::singleline(&mut self.custom_repo).hint_text("e.g. tencent/Hy-MT3-7B-GGUF").desired_width(420.0));
+                field_menu(&r, &mut self.custom_repo);
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if (ui.add_enabled(parsed.is_some(), egui::Button::new("⬇ Download")).clicked() || enter) && parsed.is_some() {
                     let (repo, pattern) = parsed.clone().unwrap();
@@ -931,19 +932,19 @@ impl TxyneApp {
                 for (i, (repo, p)) in self.downloads.iter().enumerate() {
                     ui.horizontal(|ui| {
                         if let Some(e) = p.error() {
-                            ui.colored_label(Color32::LIGHT_RED, format!("{repo}: {e}"));
+                            err_label(ui, format!("{repo}: {e}"));
                             if ui.small_button("✖").clicked() {
                                 remove = Some(i);
                             }
                         } else {
                             let done = p.done.load(Ordering::Relaxed);
                             let total = p.total.load(Ordering::Relaxed);
-                            ui.add(egui::ProgressBar::new(p.fraction()).desired_width(320.0).text(format!(
+                            bar(ui, p.fraction(), 320.0, format!(
                                 "{} · {} / {}",
                                 p.label(),
                                 human_bytes(done),
                                 human_bytes(total)
-                            )));
+                            ));
                             if ui.small_button("Cancel").clicked() {
                                 p.cancel.store(true, Ordering::Relaxed);
                             }
@@ -1059,14 +1060,14 @@ impl TxyneApp {
                 Backend::Api => {
                     egui::Grid::new("api").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                         ui.label("Base URL");
-                        changed |= ui.add(egui::TextEdit::singleline(&mut self.cfg.api_url).desired_width(360.0)).changed();
+                        { let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.api_url).desired_width(360.0)); changed |= r.changed() | field_menu(&r, &mut self.cfg.api_url); }
                         ui.end_row();
                         ui.label("API key");
-                        changed |= ui.add(egui::TextEdit::singleline(&mut self.cfg.api_key).password(true).hint_text("optional").desired_width(360.0)).changed();
+                        { let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.api_key).password(true).hint_text("optional").desired_width(360.0)); changed |= r.changed() | field_menu(&r, &mut self.cfg.api_key); }
                         ui.end_row();
                         ui.label("Model");
                         ui.horizontal(|ui| {
-                            changed |= ui.add(egui::TextEdit::singleline(&mut self.cfg.api_model).desired_width(240.0)).changed();
+                            { let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.api_model).desired_width(240.0)); changed |= r.changed() | field_menu(&r, &mut self.cfg.api_model); }
                             if ui.button("Fetch list").clicked() {
                                 let (u, k, slot, ctx) = (self.cfg.api_url.clone(), self.cfg.api_key.clone(), self.api_models.clone(), self.ctx.clone());
                                 std::thread::spawn(move || {
@@ -1082,7 +1083,8 @@ impl TxyneApp {
                         Ok(v) if !v.is_empty() => {
                             ui.horizontal(|ui| {
                                 ui.label("Search");
-                                ui.add(egui::TextEdit::singleline(&mut self.api_filter).hint_text("keywords, e.g. qwen 30b").desired_width(260.0));
+                                let r = ui.add(egui::TextEdit::singleline(&mut self.api_filter).hint_text("keywords, e.g. qwen 30b").desired_width(260.0));
+                                field_menu(&r, &mut self.api_filter);
                                 if !self.api_filter.is_empty() && ui.small_button("✕").clicked() {
                                     self.api_filter.clear();
                                 }
@@ -1106,7 +1108,7 @@ impl TxyneApp {
                             });
                         }
                         Err(e) => {
-                            ui.colored_label(Color32::LIGHT_RED, e);
+                            err_label(ui, e);
                         }
                         _ => {}
                     }
@@ -1126,7 +1128,7 @@ impl TxyneApp {
                             let v = self.cfg.engine_variant;
                             match &self.engine_dl {
                                 Some(p) if !p.finished.load(Ordering::Relaxed) => {
-                                    ui.add(egui::ProgressBar::new(p.fraction()).desired_width(260.0).text(p.label()));
+                                    bar(ui, p.fraction(), 260.0, p.label());
                                 }
                                 _ => {
                                     match engine::installed_version(v) {
@@ -1138,7 +1140,7 @@ impl TxyneApp {
                                         self.start_engine_install();
                                     }
                                     if let Some(e) = self.engine_dl.as_ref().and_then(|p| p.error()) {
-                                        ui.colored_label(Color32::LIGHT_RED, e);
+                                        err_label(ui, e);
                                     }
                                 }
                             }
@@ -1235,7 +1237,7 @@ impl TxyneApp {
                         .hint_text("e.g. sw Swahili, eu Basque")
                         .desired_width(380.0),
                 );
-                if r.changed() {
+                if field_menu(&r, &mut self.cfg.extra_languages) || r.changed() {
                     lang::set_extra(&self.cfg.extra_languages);
                     changed = true;
                 }
@@ -1260,7 +1262,8 @@ impl TxyneApp {
             section(ui, "Hotkey & behaviour");
             ui.horizontal(|ui| {
                 ui.label("Global hotkey");
-                ui.add(egui::TextEdit::singleline(&mut self.hotkey_edit).desired_width(160.0));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.hotkey_edit).desired_width(160.0));
+                field_menu(&r, &mut self.hotkey_edit);
                 if ui.button("Apply").clicked() {
                     self.cfg.hotkey = self.hotkey_edit.trim().to_string();
                     self.apply_hotkey();
@@ -1305,6 +1308,7 @@ impl TxyneApp {
                         .hint_text("owner/repo, e.g. istupakov/parakeet-tdt-0.6b-v3-onnx")
                         .desired_width(380.0),
                 );
+                field_menu(&r, &mut self.voice_model_edit);
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let norm = voice::normalize_spec(&self.voice_model_edit);
                 let edited = norm.as_deref().is_some_and(|n| n != self.cfg.voice_model);
@@ -1340,10 +1344,10 @@ impl TxyneApp {
                 );
                 match &self.voice_dl {
                     Some(p) if !p.finished.load(Ordering::Relaxed) => {
-                        ui.add(egui::ProgressBar::new(p.fraction()).desired_width(260.0).text(p.label()));
+                        bar(ui, p.fraction(), 260.0, p.label());
                     }
                     Some(p) if p.error().is_some() => {
-                        ui.colored_label(Color32::LIGHT_RED, p.error().unwrap());
+                        err_label(ui, p.error().unwrap());
                         if ui.small_button("Retry").clicked() {
                             self.start_voice_install();
                         }
@@ -1385,12 +1389,12 @@ impl TxyneApp {
             if let Some(p) = &self.update_prog {
                 ui.add_space(8.0);
                 if let Some(e) = p.error() {
-                    ui.colored_label(Color32::LIGHT_RED, e);
+                    err_label(ui, e);
                     if ui.button("OK").clicked() {
                         self.update_prog = None;
                     }
                 } else {
-                    ui.add(egui::ProgressBar::new(p.fraction()).desired_width(360.0).text(p.label()));
+                    bar(ui, p.fraction(), 360.0, p.label());
                 }
             }
 
@@ -1421,11 +1425,11 @@ impl TxyneApp {
                 ui.label(installed.clone().unwrap_or_else(|| "not installed".into()));
                 ui.horizontal(|ui| match &self.engine_dl {
                     Some(p) if !p.finished.load(Ordering::Relaxed) => {
-                        ui.add(egui::ProgressBar::new(p.fraction()).desired_width(200.0).text(p.label()));
+                        bar(ui, p.fraction(), 200.0, p.label());
                     }
                     _ => {
                         if let Some(e) = self.engine_dl.as_ref().and_then(|p| p.error()) {
-                            ui.colored_label(Color32::LIGHT_RED, e);
+                            err_label(ui, e);
                         }
                         match (&installed, &self.llama_check.res.clone()) {
                             (None, _) => {
@@ -1464,11 +1468,11 @@ impl TxyneApp {
                 ui.label(if installed { "installed" } else { "not installed" });
                 ui.horizontal(|ui| match &self.voice_dl {
                     Some(p) if !p.finished.load(Ordering::Relaxed) => {
-                        ui.add(egui::ProgressBar::new(p.fraction()).desired_width(200.0).text(p.label()));
+                        bar(ui, p.fraction(), 200.0, p.label());
                     }
                     _ => {
                         if let Some(e) = self.voice_dl.as_ref().and_then(|p| p.error()) {
-                            ui.colored_label(Color32::LIGHT_RED, e);
+                            err_label(ui, e);
                         }
                         let local = voice::installed_revision(&spec);
                         match (installed, &self.voice_check.res.clone()) {
@@ -1741,6 +1745,50 @@ impl eframe::App for TxyneApp {
 }
 
 // ------------------------------------------------------------ helpers
+
+/// Progress bar whose full text is shown on hover (long labels are cut off in the bar).
+fn bar(ui: &mut egui::Ui, fraction: f32, width: f32, text: impl Into<String>) {
+    let text = text.into();
+    ui.add(egui::ProgressBar::new(fraction).desired_width(width).text(text.clone())).on_hover_text(text);
+}
+
+/// Red message, cut to fit the line, with the whole text on hover and a right-click "Copy".
+fn err_label(ui: &mut egui::Ui, text: impl Into<String>) {
+    let text: String = text.into();
+    let r = ui
+        .add(egui::Label::new(RichText::new(&text).color(Color32::from_rgb(230, 90, 90))).truncate().sense(egui::Sense::click()))
+        .on_hover_text(&text);
+    r.context_menu(|ui| {
+        if ui.button("Copy").clicked() {
+            ui.ctx().copy_text(text.clone());
+            ui.close();
+        }
+    });
+}
+
+/// Right-click menu with Paste / Copy / Clear for a text field.
+fn field_menu(r: &egui::Response, value: &mut String) -> bool {
+    let mut changed = false;
+    r.context_menu(|ui| {
+        if ui.button("Paste").clicked() {
+            if let Some(t) = arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok()) {
+                value.push_str(t.trim());
+                changed = true;
+            }
+            ui.close();
+        }
+        if ui.button("Copy").clicked() {
+            ui.ctx().copy_text(value.clone());
+            ui.close();
+        }
+        if ui.button("Clear").clicked() {
+            value.clear();
+            changed = true;
+            ui.close();
+        }
+    });
+    changed
+}
 
 /// A background "is there something newer?" lookup.
 #[derive(Default)]

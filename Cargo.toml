@@ -14,7 +14,7 @@ anyhow = "1.0.105"
 arboard = "3.7.0"
 cpal = "0.18.2"
 dirs = "7.0.0"
-eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard", "links"] }
 egui = { version = "0.38.1", features = ["monochrome_emoji_fonts"] }
 global-hotkey = "0.11.0"
 log = "0.4.35"
