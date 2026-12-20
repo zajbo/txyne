@@ -21,8 +21,14 @@ const ORT_VERSION: &str = "1.24.2"; // matches ort 2.0.0-rc.12
 /// Default speech model. The upstream repo was re-exported on 2026-12-16 (new decoder interface),
 /// so we pin the older revision that transcribe-rs 0.3.x understands.
 pub const DEFAULT_VOICE_MODEL: &str = "istupakov/canary-1b-v2-onnx@onnx-asr-v0.13";
-/// The NeMo 128-mel preprocessor, used when a repo does not ship its own.
-const NEMO128_URL: &str = "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/nemo128.onnx";
+/// The NeMo 128-mel preprocessor, used when a repo does not ship its own. Pinned to the same
+/// onnx-asr v0.13 export as the default Canary model: the copy on `main` was re-exported on
+/// 2026-12-16 and feeds the older encoders wrong features, so they recognise nothing.
+const NEMO128_URL: &str = "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/onnx-asr-v0.13/nemo128.onnx";
+/// Size of that pinned file; a different size means an old install fetched the broken `main` copy.
+const NEMO128_SIZE: u64 = 139_764;
+/// Marker: the repo shipped its own nemo128.onnx, so its size is not checked.
+const NEMO128_OWN: &str = "nemo128.from-repo";
 /// Written into the model folder once every file is downloaded.
 const COMPLETE_MARKER: &str = "txyne-complete";
 
@@ -101,8 +107,20 @@ fn detect_arch(dir: &std::path::Path) -> Option<Arch> {
     }
 }
 
+/// Installs made before the preprocessor was pinned carry the re-exported `main` nemo128.onnx.
+/// Deleting it makes the next download fetch only the right copy.
+fn has_wrong_preprocessor(dir: &std::path::Path) -> bool {
+    let f = dir.join("nemo128.onnx");
+    !dir.join(NEMO128_OWN).exists() && std::fs::metadata(&f).map(|m| m.len() != NEMO128_SIZE).unwrap_or(false)
+}
+
 pub fn is_installed(spec: &str) -> bool {
     let dir = model_dir(spec);
+    if has_wrong_preprocessor(&dir) {
+        let _ = std::fs::remove_file(dir.join("nemo128.onnx"));
+        let _ = std::fs::remove_file(dir.join(COMPLETE_MARKER));
+        return false;
+    }
     let complete = dir.join(COMPLETE_MARKER).exists() || (spec.trim() == DEFAULT_VOICE_MODEL && detect_arch(&dir).is_some());
     ort_dll().exists() && complete
 }
@@ -149,6 +167,12 @@ fn hf_tree(repo: &str, rev: &str) -> anyhow::Result<Vec<(String, u64)>> {
 /// Picks the files to download: int8 weights where available, otherwise fp32 (+ external data).
 fn plan_files(tree: &[(String, u64)]) -> anyhow::Result<Vec<(String, u64)>> {
     let has = |p: &str| tree.iter().any(|(f, _)| f == p);
+    if tree.iter().any(|(f, _)| f.to_lowercase().ends_with(".gguf") || f.to_lowercase().ends_with(".bin")) && !tree.iter().any(|(f, _)| f.ends_with(".onnx")) {
+        anyhow::bail!(
+            "This is a GGUF/Whisper model (like the ones Handy uses now). Txyne runs ONNX models only. \
+             Use e.g. istupakov/canary-1b-v2-onnx@onnx-asr-v0.13 (default) or istupakov/parakeet-tdt-0.6b-v3-onnx@onnx-asr-v0.13"
+        );
+    }
     let decoder = if has("decoder_joint-model.int8.onnx") || has("decoder_joint-model.onnx") {
         "decoder_joint-model"
     } else if has("decoder-model.int8.onnx") || has("decoder-model.onnx") {
@@ -157,7 +181,7 @@ fn plan_files(tree: &[(String, u64)]) -> anyhow::Result<Vec<(String, u64)>> {
         anyhow::bail!(
             "Unsupported speech model: Txyne needs a NeMo Canary or Parakeet ONNX export \
              (files encoder-model.onnx, decoder-model.onnx or decoder_joint-model.onnx, vocab.txt), \
-             e.g. istupakov/parakeet-tdt-0.6b-v3-onnx"
+             e.g. istupakov/parakeet-tdt-0.6b-v3-onnx@onnx-asr-v0.13"
         );
     };
     if !has("vocab.txt") {
@@ -208,7 +232,10 @@ pub fn install(spec: String, p: Arc<Progress>) {
             .iter()
             .map(|(f, size)| (f.clone(), format!("https://huggingface.co/{repo}/resolve/{rev}/{f}"), *size))
             .collect();
-        if !urls.iter().any(|(f, _, _)| f == "nemo128.onnx") {
+        if urls.iter().any(|(f, _, _)| f == "nemo128.onnx") {
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join(NEMO128_OWN), "")?;
+        } else {
             urls.push(("nemo128.onnx".into(), NEMO128_URL.into(), download::head_size(NEMO128_URL)));
         }
         p.total.store(urls.iter().map(|u| u.2).sum(), Ordering::Relaxed);

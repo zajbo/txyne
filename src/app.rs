@@ -1305,7 +1305,7 @@ impl TxyneApp {
                 ui.label("Voice model");
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.voice_model_edit)
-                        .hint_text("owner/repo, e.g. istupakov/parakeet-tdt-0.6b-v3-onnx")
+                        .hint_text("owner/repo, e.g. istupakov/parakeet-tdt-0.6b-v3-onnx@onnx-asr-v0.13")
                         .desired_width(380.0),
                 );
                 field_menu(&r, &mut self.voice_model_edit);
@@ -1331,7 +1331,7 @@ impl TxyneApp {
                 open_path(&voice::last_recording_path());
             }
             ui.label(
-                RichText::new("Any NeMo Canary or Parakeet ONNX export from Hugging Face (onnx-asr layout). Pin a revision with @, e.g. owner/repo@v1.")
+                RichText::new("Any NeMo Canary or Parakeet ONNX export from Hugging Face (onnx-asr layout), not GGUF. istupakov models need @onnx-asr-v0.13, e.g. istupakov/parakeet-tdt-0.6b-v3-onnx@onnx-asr-v0.13.")
                     .weak()
                     .small(),
             );
