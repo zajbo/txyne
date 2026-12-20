@@ -592,7 +592,7 @@ impl TxyneApp {
                 };
                 ui.add_sized([150.0, 20.0], egui::Label::new(RichText::new(txt).strong()))
                     .on_hover_text(hover);
-            } else if code_combo(ui, "src", &mut self.cfg.source_lang) {
+            } else if code_combo(ui, "src", &mut self.cfg.source_lang, &self.cfg.favorite_langs.clone()) {
                 self.save();
             }
             if ui.button("↔").on_hover_text("Swap languages").clicked() {
@@ -609,7 +609,7 @@ impl TxyneApp {
                 }
             }
             let tgt_auto = format!("Smart · {}", lang::name(&self.target_code()));
-            lang_combo(ui, "tgt", &mut self.tgt_choice, &tgt_auto);
+            lang_combo(ui, "tgt", &mut self.tgt_choice, &tgt_auto, &self.cfg.favorite_langs.clone());
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.busy {
@@ -1224,11 +1224,26 @@ impl TxyneApp {
             section(ui, "Languages");
             ui.horizontal(|ui| {
                 ui.label("Smart pair: text in");
-                changed |= code_combo(ui, "prim", &mut self.cfg.primary_lang);
+                changed |= code_combo(ui, "prim", &mut self.cfg.primary_lang, &[]);
                 ui.label("translate to");
-                changed |= code_combo(ui, "sec", &mut self.cfg.secondary_lang);
+                changed |= code_combo(ui, "sec", &mut self.cfg.secondary_lang, &[]);
                 ui.label("(anything else goes to the primary language)");
             });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Favourite languages");
+                while self.cfg.favorite_langs.len() < 3 {
+                    self.cfg.favorite_langs.push("en".into());
+                }
+                for i in 0..3 {
+                    let mut v = self.cfg.favorite_langs[i].clone();
+                    if code_combo(ui, &format!("fav{i}"), &mut v, &[]) {
+                        self.cfg.favorite_langs[i] = v;
+                        changed = true;
+                    }
+                }
+            });
+            ui.label(RichText::new("Pinned at the top of the language lists next to the translate button. In any list, press a letter to jump to a language, Enter to choose.").weak().small());
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label("Extra languages");
@@ -1697,14 +1712,14 @@ impl eframe::App for TxyneApp {
                 self.tray = build_tray(self.tray_tx.clone(), ctx.clone());
             }
         }
-        // Text pasted or typed while no field has focus (e.g. dictation apps such as Handy that
+        // Text pasted while no field has focus (e.g. dictation apps such as Handy that
         // press Ctrl+V into the window) goes into the left panel instead of being dropped.
         if self.tab == Tab::Translate && ctx.memory(|m| m.focused().is_none()) {
             let incoming: String = ctx.input(|i| {
                 i.events
                     .iter()
                     .filter_map(|e| match e {
-                        egui::Event::Paste(t) | egui::Event::Text(t) => Some(t.as_str()),
+                        egui::Event::Paste(t) => Some(t.as_str()),
                         _ => None,
                     })
                     .collect()
@@ -1863,25 +1878,93 @@ fn accent() -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
 }
 
-fn lang_combo(ui: &mut egui::Ui, id: &str, value: &mut String, auto_label: &str) {
-    let text = if value == "auto" { auto_label.to_string() } else { lang::name(value).to_string() };
-    egui::ComboBox::from_id_salt(id).width(170.0).selected_text(text).show_ui(ui, |ui| {
-        ui.selectable_value(value, "auto".to_string(), auto_label);
-        ui.separator();
-        for (code, name) in lang::all() {
-            ui.selectable_value(value, code, name);
+/// Language dropdown with keyboard search: typing a letter jumps to the next language starting with it
+/// (repeat to go on), arrows move, Enter picks. `auto` adds a first "automatic" entry (code "auto"),
+/// `favs` are pinned right below it.
+fn lang_dropdown(ui: &mut egui::Ui, id: &str, value: &mut String, auto: Option<&str>, favs: &[String], width: f32) -> bool {
+    let selected = match (value.as_str(), auto) {
+        ("auto", Some(a)) => a.to_string(),
+        (v, _) => lang::name(v),
+    };
+    let all = lang::all();
+    let mut entries: Vec<(String, String)> = Vec::new();
+    if let Some(a) = auto {
+        entries.push(("auto".into(), a.to_string()));
+    }
+    let n_auto = entries.len();
+    for f in favs {
+        if all.iter().any(|(c, _)| c == f) && !entries[n_auto..].iter().any(|(c, _)| c == f) {
+            entries.push((f.clone(), lang::name(f)));
         }
-    });
-}
+    }
+    let n_pinned = entries.len();
+    entries.extend(all);
 
-fn code_combo(ui: &mut egui::Ui, id: &str, value: &mut String) -> bool {
     let mut changed = false;
-    egui::ComboBox::from_id_salt(id).width(120.0).selected_text(lang::name(value)).show_ui(ui, |ui| {
-        for (code, name) in lang::all() {
-            changed |= ui.selectable_value(value, code, name).changed();
+    egui::ComboBox::from_id_salt(id).width(width).selected_text(selected).show_ui(ui, |ui| {
+        let key = ui.id().with("kbd_cursor");
+        let mut cursor: Option<usize> = ui.data(|d| d.get_temp(key));
+        let before = cursor;
+        let mut commit = false;
+        let n = entries.len();
+        for e in ui.input(|i| i.events.clone()) {
+            match e {
+                egui::Event::Text(t) => {
+                    if let Some(c) = t.chars().next().filter(|c| c.is_alphabetic()) {
+                        let c = c.to_lowercase().next().unwrap_or(c);
+                        let start = cursor.map(|x| x + 1).unwrap_or(0);
+                        let hit = (0..n).map(|k| (start + k) % n).find(|&i| entries[i].1.to_lowercase().starts_with(c));
+                        if hit.is_some() {
+                            cursor = hit;
+                        }
+                    }
+                }
+                egui::Event::Key { key: egui::Key::ArrowDown, pressed: true, .. } => {
+                    cursor = Some(cursor.map(|x| (x + 1).min(n - 1)).unwrap_or(0));
+                }
+                egui::Event::Key { key: egui::Key::ArrowUp, pressed: true, .. } => {
+                    cursor = Some(cursor.map(|x| x.saturating_sub(1)).unwrap_or(0));
+                }
+                egui::Event::Key { key: egui::Key::Enter, pressed: true, .. } if cursor.is_some() => commit = true,
+                _ => {}
+            }
         }
+        for (i, (code, name)) in entries.iter().enumerate() {
+            // Rules between the groups: automatic entry | pinned favourites | everything.
+            if (i == n_auto && n_auto > 0) || (i == n_pinned && n_pinned > n_auto) {
+                ui.separator();
+            }
+            let r = ui.selectable_label(*value == *code, name);
+            if cursor == Some(i) {
+                ui.painter().rect_stroke(r.rect, 3.0, egui::Stroke::new(1.5, accent()), egui::StrokeKind::Inside);
+                if cursor != before {
+                    r.scroll_to_me(Some(egui::Align::Center));
+                }
+            }
+            if r.clicked() || (commit && cursor == Some(i)) {
+                *value = code.clone();
+                changed = true;
+                cursor = None;
+                ui.close();
+            }
+        }
+        ui.data_mut(|d| {
+            if let Some(c) = cursor {
+                d.insert_temp(key, c);
+            } else {
+                d.remove::<usize>(key);
+            }
+        });
     });
     changed
+}
+
+fn lang_combo(ui: &mut egui::Ui, id: &str, value: &mut String, auto_label: &str, favs: &[String]) {
+    lang_dropdown(ui, id, value, Some(auto_label), favs, 190.0);
+}
+
+fn code_combo(ui: &mut egui::Ui, id: &str, value: &mut String, favs: &[String]) -> bool {
+    lang_dropdown(ui, id, value, None, favs, 130.0)
 }
 
 fn open_path(p: &std::path::Path) {

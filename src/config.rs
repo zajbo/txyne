@@ -56,6 +56,8 @@ pub struct Config {
     pub secondary_lang: String,
     /// Languages added to the built-in list, e.g. "sw Swahili, eu Basque".
     pub extra_languages: String,
+    /// Three languages pinned at the top of the language dropdowns (ISO codes).
+    pub favorite_langs: Vec<String>,
 
     // --- LLM ---
     pub backend: Backend,
@@ -106,6 +108,7 @@ impl Default for Config {
             primary_lang: "cs".into(),
             secondary_lang: "en".into(),
             extra_languages: String::new(),
+            favorite_langs: vec!["en".into(), "de".into(), "cs".into()],
             backend: Backend::Local,
             api_url: "http://localhost:11434/v1".into(),
             api_key: String::new(),
