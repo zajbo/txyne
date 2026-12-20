@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
-use transcribe_rs::onnx::canary::CanaryModel;
+use transcribe_rs::onnx::canary::{CanaryModel, CanaryParams};
 use transcribe_rs::onnx::parakeet::ParakeetModel;
 use transcribe_rs::onnx::Quantization;
 use transcribe_rs::{SpeechModel, TranscribeOptions};
@@ -107,6 +107,26 @@ pub fn is_installed(spec: &str) -> bool {
     ort_dll().exists() && complete
 }
 
+/// Commit id of the model on Hugging Face right now.
+pub fn remote_revision(spec: &str) -> anyhow::Result<String> {
+    let (repo, rev) = parse_spec(spec).ok_or_else(|| anyhow::anyhow!("invalid model name"))?;
+    let url = format!("https://huggingface.co/api/models/{repo}/revision/{rev}");
+    let mut resp = download::agent().get(&url).call()?;
+    let v: serde_json::Value = resp.body_mut().read_json()?;
+    v["sha"].as_str().map(String::from).ok_or_else(|| anyhow::anyhow!("no revision info"))
+}
+
+/// Commit id the installed copy was downloaded from (unknown for installs made before v0.3).
+pub fn installed_revision(spec: &str) -> Option<String> {
+    let s = std::fs::read_to_string(model_dir(spec).join(COMPLETE_MARKER)).ok()?;
+    s.lines().nth(1).map(|l| l.trim().to_string()).filter(|l| !l.is_empty())
+}
+
+/// Deletes the downloaded model files (ONNX Runtime stays), e.g. before downloading a newer copy.
+pub fn remove(spec: &str) {
+    let _ = std::fs::remove_dir_all(model_dir(spec));
+}
+
 /// Files of `repo` at `rev`: (path, size).
 fn hf_tree(repo: &str, rev: &str) -> anyhow::Result<Vec<(String, u64)>> {
     let url = format!("https://huggingface.co/api/models/{repo}/tree/{rev}?recursive=true");
@@ -199,7 +219,8 @@ pub fn install(spec: String, p: Arc<Progress>) {
             download::download(url, &dir.join(f), &p, base)?;
             base += size;
         }
-        std::fs::write(dir.join(COMPLETE_MARKER), &spec)?;
+        let sha = remote_revision(&spec).unwrap_or_default();
+        std::fs::write(dir.join(COMPLETE_MARKER), format!("{spec}\n{sha}"))?;
         Ok(())
     })();
     match r {
@@ -227,7 +248,7 @@ fn init_ort() -> anyhow::Result<()> {
 /// Lazily loaded speech model shared between threads.
 pub struct Transcriber {
     /// (model spec, loaded model)
-    model: Mutex<Option<(String, Box<dyn SpeechModel>)>>,
+    model: Mutex<Option<(String, Model)>>,
     loaded: AtomicBool,
     loading: AtomicBool,
 }
@@ -254,11 +275,11 @@ impl Transcriber {
             self.loaded.store(false, Ordering::Relaxed);
             self.loading.store(true, Ordering::Relaxed);
             let dir = model_dir(spec);
-            let r = init_ort().and_then(|_| -> anyhow::Result<Box<dyn SpeechModel>> {
+            let r = init_ort().and_then(|_| -> anyhow::Result<Model> {
                 let q = Quantization::Int8; // falls back to fp32 files when no int8 exist
                 Ok(match detect_arch(&dir) {
-                    Some(Arch::Canary) => Box::new(CanaryModel::load(&dir, &q).map_err(|e| anyhow::anyhow!("load voice model: {e}"))?),
-                    Some(Arch::Parakeet) => Box::new(ParakeetModel::load(&dir, &q).map_err(|e| anyhow::anyhow!("load voice model: {e}"))?),
+                    Some(Arch::Canary) => Model::Canary(CanaryModel::load(&dir, &q).map_err(|e| anyhow::anyhow!("load voice model: {e}"))?),
+                    Some(Arch::Parakeet) => Model::Parakeet(ParakeetModel::load(&dir, &q).map_err(|e| anyhow::anyhow!("load voice model: {e}"))?),
                     None => anyhow::bail!("voice model {spec} is incomplete – download it again"),
                 })
             });
@@ -279,11 +300,37 @@ impl Transcriber {
         self.load(spec)?;
         let mut m = self.model.lock().unwrap();
         let (_, model) = m.as_mut().unwrap();
-        let r = model
-            .transcribe(samples, &TranscribeOptions { language: Some(lang.to_string()), ..Default::default() })
-            .map_err(|e| anyhow::anyhow!("transcribe: {e}"))?;
-        Ok(r.text.trim().to_string())
+        let err = |e: transcribe_rs::TranscribeError| anyhow::anyhow!("transcribe: {e}");
+        let text = match model {
+            Model::Parakeet(p) => p
+                .transcribe(samples, &TranscribeOptions { language: Some(lang.to_string()), ..Default::default() })
+                .map_err(err)?
+                .text,
+            Model::Canary(c) => {
+                let params = CanaryParams { language: Some(lang.to_string()), ..Default::default() };
+                let t = c.transcribe_with(samples, &params).map_err(err)?.text;
+                if !t.trim().is_empty() {
+                    t
+                } else {
+                    // Canary sometimes stops right away on audio that starts/ends abruptly, and its
+                    // number normalisation (ITN) can swallow short phrases. Retry once with
+                    // half a second of silence around the speech and without ITN.
+                    let mut padded = vec![0.0f32; 8_000];
+                    padded.extend_from_slice(samples);
+                    padded.extend(std::iter::repeat_n(0.0f32, 8_000));
+                    let params = CanaryParams { use_itn: false, ..params };
+                    c.transcribe_with(&padded, &params).map_err(err)?.text
+                }
+            }
+        };
+        Ok(text.trim().to_string())
     }
+}
+
+/// A loaded speech model.
+enum Model {
+    Canary(CanaryModel),
+    Parakeet(ParakeetModel),
 }
 
 /// Microphone recording on its own thread (cpal streams are not Send).
@@ -404,6 +451,7 @@ fn record(
     }
     drop(stream);
     let raw = std::mem::take(&mut *buf.lock().unwrap());
+    let raw_peak = raw.iter().fold(0.0f32, |m, s| m.max(s.abs()));
     let mut out = resample(&raw, rate, 16_000);
     // Quiet microphones: normalise to ~0.7 peak (only if there is some signal at all).
     let peak = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
@@ -411,6 +459,8 @@ fn record(
         let g = 0.7 / peak;
         out.iter_mut().for_each(|s| *s *= g);
     }
+    *LAST_STATS.lock().unwrap() = Some(RecStats { device_rate: rate, channels: channels as u16, raw_peak });
+    let _ = write_wav(&last_recording_path(), &out);
     Ok(out)
 }
 
@@ -420,12 +470,30 @@ pub fn is_silent(samples: &[f32]) -> bool {
     samples.iter().fold(0.0f32, |m, s| m.max(s.abs())) < 0.003
 }
 
-/// Linear resampling – plenty for speech.
+/// Resampling for speech: when downsampling, a moving-average low-pass first (so e.g. 48 kHz
+/// noise above 8 kHz does not fold into the speech band), then linear interpolation.
 fn resample(x: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to || x.is_empty() {
         return x.to_vec();
     }
     let ratio = from as f64 / to as f64;
+    let filtered: Vec<f32>;
+    let x = if ratio > 1.0 {
+        let w = ratio.round().max(1.0) as usize;
+        let mut acc = 0.0f32;
+        filtered = (0..x.len())
+            .map(|i| {
+                acc += x[i];
+                if i >= w {
+                    acc -= x[i - w];
+                }
+                acc / (i + 1).min(w) as f32
+            })
+            .collect();
+        &filtered[..]
+    } else {
+        x
+    };
     let n = (x.len() as f64 / ratio) as usize;
     (0..n)
         .map(|i| {
@@ -437,6 +505,46 @@ fn resample(x: &[f32], from: u32, to: u32) -> Vec<f32> {
             a + (b - a) * f
         })
         .collect()
+}
+
+/// Facts about the last recording, shown when nothing was recognised.
+#[derive(Clone, Copy)]
+pub struct RecStats {
+    pub device_rate: u32,
+    pub channels: u16,
+    pub raw_peak: f32,
+}
+
+static LAST_STATS: Mutex<Option<RecStats>> = Mutex::new(None);
+
+pub fn last_stats() -> Option<RecStats> {
+    *LAST_STATS.lock().unwrap()
+}
+
+/// The last recording exactly as the speech model got it (16 kHz mono), for checking by ear.
+pub fn last_recording_path() -> PathBuf {
+    crate::config::data_dir().join("last-recording.wav")
+}
+
+fn write_wav(path: &std::path::Path, samples: &[f32]) -> std::io::Result<()> {
+    let data_len = (samples.len() * 2) as u32;
+    let mut b = Vec::with_capacity(44 + data_len as usize);
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&(36 + data_len).to_le_bytes());
+    b.extend_from_slice(b"WAVEfmt ");
+    b.extend_from_slice(&16u32.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    b.extend_from_slice(&1u16.to_le_bytes()); // mono
+    b.extend_from_slice(&16_000u32.to_le_bytes());
+    b.extend_from_slice(&32_000u32.to_le_bytes());
+    b.extend_from_slice(&2u16.to_le_bytes());
+    b.extend_from_slice(&16u16.to_le_bytes());
+    b.extend_from_slice(b"data");
+    b.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        b.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    std::fs::write(path, b)
 }
 
 #[cfg(test)]
@@ -460,5 +568,15 @@ mod tests {
         let files: Vec<String> = plan_files(&tree).unwrap().into_iter().map(|f| f.0).collect();
         assert_eq!(files, ["vocab.txt", "encoder-model.int8.onnx", "decoder_joint-model.int8.onnx", "nemo128.onnx"]);
         assert!(plan_files(&[("model.onnx".to_string(), 1)]).is_err());
+    }
+
+    #[test]
+    fn resample_48k() {
+        // 1 s of a 440 Hz tone at 48 kHz → 16 000 samples, amplitude kept.
+        let x: Vec<f32> = (0..48_000).map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5).collect();
+        let y = resample(&x, 48_000, 16_000);
+        assert_eq!(y.len(), 16_000);
+        let peak = y.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak > 0.45 && peak <= 0.5, "{peak}");
     }
 }

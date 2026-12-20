@@ -4,7 +4,9 @@
 
 # Txyne
 
-**A tiny translator that runs on your own computer.**
+### Multi-Purpose-Entity
+
+**A tiny helper that runs on your own computer. Today it translates and turns speech into text.**
 Select text anywhere, press **Ctrl+Alt+T**, read the translation. Nothing is sent to the cloud.
 
 [**⬇ Download for Windows**](https://github.com/zajbo/txyne/releases/latest) · [Čeština](README.cs.md) · [Branding for your company](docs/BRANDING.md) · [Build it yourself](docs/BUILD.md)
@@ -26,7 +28,7 @@ It translates text with an AI model that lives **on your PC**, so your texts sta
 * 🔔 **A notification** tells you when a long translation is ready.
 * 🧠 **It helps you pick a model** – it measures your computer and suggests the best free translation models.
 * 📊 **Status bar** – which model is used, speed (tokens per second), free memory, time of the last translation.
-* ⬆ **Updates and rollback** with a single button in *About*.
+* ⬆ **Updates per component** in *About*: the program, the llama.cpp engine and the speech model each have their own button.
 
 ## Install (3 minutes, no technical skills needed)
 
@@ -57,22 +59,48 @@ It translates text with an AI model that lives **on your PC**, so your texts sta
 </tr>
 <tr>
 <td align="center"><sub>Txyne measures your PC and suggests models</sub></td>
-<td align="center"><sub>One button for updates and rollback</sub></td>
+<td align="center"><sub>Components and their updates</sub></td>
 </tr>
 </table>
 
 ## Updating and going back
 
-Open **About**. When a new version exists, the button says **⬆ New version 1.2.3** – click it and Txyne restarts in the new version.
-If you do not like it, the same button now says **↩ Rollback to 1.2.2**. One click and you are back.
+Open **About** → *Components and updates*. Each part that can be updated on its own has its own button:
+
+* **Txyne** – when a new version exists the button says **⬆ Update to 1.2.3**; Txyne restarts in the new version. If you do not like it, the button then says **↩ Rollback to 1.2.2**.
+* **llama.cpp** – **Check** looks for a newer engine build, **⬆ Update to bXXXX** installs it.
+* **Speech model** – **Check** compares your copy with Hugging Face, **⬆ Update** downloads the current files.
+
+The other libraries are built into the program and update together with it.
 
 ## Your data
 
 Everything is stored in two folders: `%LOCALAPPDATA%\Txyne` (engine, models) and `%APPDATA%\Txyne` (settings). Delete them to remove all traces. Texts are never uploaded. The only internet traffic is downloading models/engine and checking for updates.
 
-## For your company: your logo and colours
+## For your company: your own name, logo and colour
 
-Txyne can carry **your** name, logo and colour. Details (also for non-technical people): [docs/BRANDING.md](docs/BRANDING.md).
+You do everything on the GitHub website, nothing to install. It takes about 15 minutes.
+
+**What you need:** a GitHub account with access to this repository, and your logo as a **square PNG with a transparent background** (at least 256 × 256 px).
+
+1. **Create the folder.** On the repository page open the folder **branding** → **Add file → Create new file**. In the name box type `my-company/brand.toml` (the slash creates the folder `my-company`; use lowercase letters and dashes only).
+2. **Fill in the settings.** Paste this and change the text in quotes:
+   ```toml
+   name    = "My Company"            # shown in the top bar, window title and tray
+   tagline = "Multi-Purpose-Entity"  # shown in About
+   accent  = "#F53D05"               # main colour of buttons (# and 6 characters)
+   vendor  = "Prepared for My Company"  # optional line in About, may stay ""
+   website = "https://www.example.com"
+   ```
+   Click **Commit changes** (green button) → **Commit changes** again.
+3. **Upload the logo.** Open the new folder `branding/my-company` → **Add file → Upload files** → drag in your logo. The file **must be called `logo.png`** (rename it on your computer first). Click **Commit changes**.
+4. **Build your version.** Open the **Actions** tab → **Build Windows exe** (left) → **Run workflow** (grey button, right). In *Branding folder* type `my-company` → green **Run workflow**.
+5. **Wait 5–10 minutes** until the yellow circle turns into a green tick ✅ (a red ❌ means an error; send a screenshot to the developer).
+6. **Download.** Click the finished run, scroll down to **Artifacts** and click **txyne-win64-my-company**. Unzip it: inside is your `txyne.exe`.
+
+Your logo appears at the start of the tab bar and in *About*; the window, taskbar and tray icon stays the Txyne "T". More tips: [docs/BRANDING.md](docs/BRANDING.md).
+
+> If this repository is public, files you upload are public too. For a customer's logo use a private repository.
 
 ## Build it yourself
 

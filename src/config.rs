@@ -54,6 +54,8 @@ pub struct Config {
     /// anything else goes to `primary_lang`. Codes are ISO 639-1.
     pub primary_lang: String,
     pub secondary_lang: String,
+    /// Languages added to the built-in list, e.g. "sw Swahili, eu Basque".
+    pub extra_languages: String,
 
     // --- LLM ---
     pub backend: Backend,
@@ -103,6 +105,7 @@ impl Default for Config {
             close_to_tray: false,
             primary_lang: "cs".into(),
             secondary_lang: "en".into(),
+            extra_languages: String::new(),
             backend: Backend::Local,
             api_url: "http://localhost:11434/v1".into(),
             api_key: String::new(),

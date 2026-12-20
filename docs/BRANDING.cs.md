@@ -18,7 +18,7 @@ branding/
 
    ```toml
    name    = "Moje firma"                  # zobrazí se nahoře v okně
-   tagline = "Local universal translator"  # zobrazí se v About
+   tagline = "Multi-Purpose-Entity"      # zobrazí se v About
    accent  = "#F53D05"                     # hlavní barva tlačítek (6 znaků za #)
    vendor  = "Prepared for Moje firma"     # nepovinný řádek v About
    website = "https://www.example.com"

@@ -17,7 +17,7 @@ impl Default for Raw {
     fn default() -> Self {
         Self {
             name: "Txyne".into(),
-            tagline: String::new(),
+            tagline: "Multi-Purpose-Entity".into(),
             accent: "#7C5CFF".into(),
             vendor: String::new(),
             website: String::new(),

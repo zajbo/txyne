@@ -74,12 +74,48 @@ pub const LANGUAGES: &[Language] = &[
     Language { code: "cy", name: "Welsh", wl: Lang::Cym },
 ];
 
-pub fn name(code: &str) -> &'static str {
+/// Extra languages added by the user in Settings ("code Name" per entry).
+static EXTRA: std::sync::RwLock<Vec<(String, String)>> = std::sync::RwLock::new(Vec::new());
+
+/// Parses the Settings text, e.g. "sw Swahili, eu Basque" or one entry per line.
+pub fn parse_extra(text: &str) -> Vec<(String, String)> {
+    text.split([',', ';', '\n'])
+        .filter_map(|e| {
+            let e = e.trim();
+            let (code, name) = e.split_once(|c: char| c.is_whitespace() || c == '=')?;
+            let (code, name) = (code.trim().to_lowercase(), name.trim().trim_start_matches('=').trim().to_string());
+            (!code.is_empty() && !name.is_empty()).then_some((code, name))
+        })
+        .collect()
+}
+
+pub fn set_extra(text: &str) {
+    *EXTRA.write().unwrap() = parse_extra(text);
+}
+
+/// Every language the UI offers: built-in list plus the user's extras, as (code, name).
+pub fn all() -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = LANGUAGES.iter().map(|l| (l.code.to_string(), l.name.to_string())).collect();
+    for (c, n) in EXTRA.read().unwrap().iter() {
+        if let Some(x) = v.iter_mut().find(|x| x.0 == *c) {
+            x.1 = n.clone();
+        } else {
+            v.push((c.clone(), n.clone()));
+        }
+    }
+    v.sort_by(|a, b| a.1.cmp(&b.1));
+    v
+}
+
+pub fn name(code: &str) -> String {
+    if let Some((_, n)) = EXTRA.read().unwrap().iter().find(|(c, _)| c == code) {
+        return n.clone();
+    }
     LANGUAGES
         .iter()
         .find(|l| l.code == code)
-        .map(|l| l.name)
-        .unwrap_or("Unknown")
+        .map(|l| l.name.to_string())
+        .unwrap_or_else(|| if code.is_empty() { "Unknown".into() } else { code.to_string() })
 }
 
 fn to_code(l: Lang) -> &'static str {
@@ -172,5 +208,13 @@ mod tests {
         assert_eq!(detect("Ich möchte heute Abend ins Kino gehen.").unwrap().code, "de");
         assert_eq!(smart_target("sk", "cs", "en"), "en");
         assert_eq!(smart_target("de", "cs", "en"), "cs");
+    }
+
+    #[test]
+    fn extra_languages() {
+        assert_eq!(
+            parse_extra("sw Swahili, eu=Basque\n gd  Scottish Gaelic ; bad"),
+            vec![("sw".into(), "Swahili".into()), ("eu".into(), "Basque".into()), ("gd".into(), "Scottish Gaelic".into())]
+        );
     }
 }

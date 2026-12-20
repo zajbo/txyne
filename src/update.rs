@@ -36,7 +36,10 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 
 pub fn latest() -> anyhow::Result<Release> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let mut resp = download::agent().get(&url).header("Accept", "application/vnd.github+json").call()?;
+    let mut resp = match download::agent().get(&url).header("Accept", "application/vnd.github+json").call() {
+        Err(ureq::Error::StatusCode(404)) => anyhow::bail!("no version published yet"),
+        r => r?,
+    };
     let v: serde_json::Value = resp.body_mut().read_json()?;
     let tag = v["tag_name"].as_str().ok_or_else(|| anyhow::anyhow!("no release published yet"))?;
     let asset = v["assets"]

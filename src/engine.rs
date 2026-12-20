@@ -259,6 +259,11 @@ fn find_file(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Tag of the newest llama.cpp release that has a Windows build for `v`, e.g. "b6512".
+pub fn latest_tag(v: EngineVariant) -> anyhow::Result<String> {
+    latest_asset(&format!("bin-win-{}-x64.zip", v.asset_tag())).map(|(tag, _)| tag)
+}
+
 fn latest_asset(suffix: &str) -> anyhow::Result<(String, String)> {
     let mut resp = download::agent()
         .get("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest")
