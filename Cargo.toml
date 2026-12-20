@@ -3,7 +3,7 @@ name = "txyne"
 version = "0.2.0"
 edition = "2024"
 license = "MIT"
-description = "Txyne – lightweight universal translator powered by local LLMs"
+description = "Txyne – InterGalactic Multi-Purpose-Entity Know-It-All: a lightweight helper powered by local LLMs (translation, voice input)"
 
 [[bin]]
 name = "txyne"
@@ -14,10 +14,11 @@ anyhow = "1.0.105"
 arboard = "3.7.0"
 cpal = "0.18.2"
 dirs = "7.0.0"
-eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard", "links"] }
 egui = { version = "0.38.1", features = ["monochrome_emoji_fonts"] }
 global-hotkey = "0.11.0"
 log = "0.4.35"
+ndarray = "0.17"
 ort = { version = "=2.0.0-rc.12", features = ["load-dynamic"] }
 png = "0.17"
 raw-window-handle = "0.6"

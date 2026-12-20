@@ -6,12 +6,45 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+/// Quantizations tried, in order, when the user gives no explicit one.
+const QUANT_PREFERENCE: &[&str] = &["Q4_K_M", "Q4_K_S", "Q4_0", "Q5_K_M", "Q6_K", "Q8_0"];
+
+/// What the user pasted into the "Hugging Face model" box → (repo, file pattern).
+/// Accepts `owner/Model-GGUF`, `owner/Model-GGUF:Q8_0`, `hf.co/owner/Model-GGUF`,
+/// a huggingface.co URL, or a link to one .gguf file. Empty pattern = pick the quantization automatically.
+pub fn parse_hf_input(input: &str) -> Option<(String, String)> {
+    let s = input.trim().trim_start_matches("https://").trim_start_matches("http://");
+    let s = s
+        .strip_prefix("huggingface.co/")
+        .or_else(|| s.strip_prefix("hf.co/"))
+        .unwrap_or(s)
+        .trim_end_matches('/');
+    let (s, mut pattern) = match s.split_once(':') {
+        Some((a, b)) => (a, b.trim().to_string()),
+        None => (s, String::new()),
+    };
+    let parts: Vec<&str> = s.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let repo = format!("{}/{}", parts[0], parts[1]);
+    // .../blob/main/file.gguf or .../resolve/main/file.gguf → that exact file
+    if let Some(file) = parts.last().filter(|f| f.to_lowercase().ends_with(".gguf")) {
+        pattern = file.split('?').next().unwrap_or(file).to_string();
+    }
+    Some((repo, pattern))
+}
+
 /// Files in a HF repo matching `pattern` (*.gguf, no mmproj). Returns (path, size).
+/// An empty pattern picks the first available quantization of `QUANT_PREFERENCE`.
 pub fn hf_resolve(repo: &str, pattern: &str) -> anyhow::Result<Vec<(String, u64)>> {
     let url = format!("https://huggingface.co/api/models/{repo}/tree/main?recursive=true");
-    let mut resp = download::agent().get(&url).call()?;
+    let mut resp = download::agent()
+        .get(&url)
+        .call()
+        .map_err(|e| anyhow::anyhow!("{repo} not found on Hugging Face ({e})"))?;
     let v: serde_json::Value = resp.body_mut().read_json()?;
-    let mut files: Vec<(String, u64)> = v
+    let mut ggufs: Vec<(String, u64)> = v
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("unexpected HF response"))?
         .iter()
@@ -22,17 +55,37 @@ pub fn hf_resolve(repo: &str, pattern: &str) -> anyhow::Result<Vec<(String, u64)
         })
         .filter(|(p, _)| {
             let l = p.to_lowercase();
-            l.ends_with(".gguf") && !l.contains("mmproj") && p.contains(pattern)
+            l.ends_with(".gguf") && !l.contains("mmproj")
         })
         .collect();
+    if ggufs.is_empty() {
+        anyhow::bail!("{repo} contains no .gguf files – pick a GGUF repo (usually named …-GGUF)");
+    }
+    ggufs.sort();
+    let matches = |pat: &str| -> Vec<(String, u64)> {
+        let pat = pat.to_lowercase();
+        ggufs.iter().filter(|(p, _)| p.to_lowercase().contains(&pat)).cloned().collect()
+    };
+    let mut files = if pattern.is_empty() {
+        QUANT_PREFERENCE
+            .iter()
+            .map(|q| matches(q))
+            .find(|f| !f.is_empty())
+            .unwrap_or_else(|| ggufs.clone())
+    } else {
+        matches(pattern)
+    };
     if files.is_empty() {
         anyhow::bail!("no .gguf matching '{pattern}' in {repo}");
     }
-    files.sort();
-    // If several different quant files match (not shards), keep the first only.
-    let is_sharded = files.iter().all(|(p, _)| p.contains("-of-"));
-    if !is_sharded {
-        files.truncate(1);
+    // Keep one model: the first file, plus its other shards if it is split.
+    let first = files[0].0.rsplit('/').next().unwrap_or(&files[0].0).to_string();
+    match shard_prefix(&first) {
+        Some(prefix) => {
+            let prefix = prefix.to_string();
+            files.retain(|(p, _)| shard_prefix(p.rsplit('/').next().unwrap_or(p)) == Some(prefix.as_str()));
+        }
+        None => files.truncate(1),
     }
     Ok(files)
 }
@@ -223,6 +276,20 @@ pub fn search_online(hw: &crate::hw::HwInfo) -> anyhow::Result<Vec<Suggestion>> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parse_input() {
+        use super::parse_hf_input as p;
+        assert_eq!(p("tencent/Hy-MT3-7B-GGUF"), Some(("tencent/Hy-MT3-7B-GGUF".into(), "".into())));
+        assert_eq!(p(" tencent/Hy-MT3-7B-GGUF:Q8_0 "), Some(("tencent/Hy-MT3-7B-GGUF".into(), "Q8_0".into())));
+        assert_eq!(p("https://huggingface.co/tencent/Hy-MT3-7B-GGUF/"), Some(("tencent/Hy-MT3-7B-GGUF".into(), "".into())));
+        assert_eq!(p("hf.co/a/b-GGUF:Q4_K_M"), Some(("a/b-GGUF".into(), "Q4_K_M".into())));
+        assert_eq!(
+            p("https://huggingface.co/a/b-GGUF/blob/main/b-Q5_K_M.gguf"),
+            Some(("a/b-GGUF".into(), "b-Q5_K_M.gguf".into()))
+        );
+        assert_eq!(p("nonsense"), None);
+    }
+
     #[test]
     #[ignore = "needs network"]
     fn search_live() {

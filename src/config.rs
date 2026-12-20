@@ -54,6 +54,10 @@ pub struct Config {
     /// anything else goes to `primary_lang`. Codes are ISO 639-1.
     pub primary_lang: String,
     pub secondary_lang: String,
+    /// Languages added to the built-in list, e.g. "sw Swahili, eu Basque".
+    pub extra_languages: String,
+    /// Three languages pinned at the top of the language dropdowns (ISO codes).
+    pub favorite_langs: Vec<String>,
 
     // --- LLM ---
     pub backend: Backend,
@@ -76,6 +80,8 @@ pub struct Config {
     // --- voice ---
     pub voice_enabled: bool,
     pub voice_preload: bool,
+    /// Hugging Face repo of the speech model ("owner/repo" or "owner/repo@revision").
+    pub voice_model: String,
     /// Language spoken into the microphone (Canary needs a hint).
     pub voice_lang: String,
     /// Input device name; empty = system default.
@@ -101,6 +107,8 @@ impl Default for Config {
             close_to_tray: false,
             primary_lang: "cs".into(),
             secondary_lang: "en".into(),
+            extra_languages: String::new(),
+            favorite_langs: vec!["en".into(), "de".into(), "cs".into()],
             backend: Backend::Local,
             api_url: "http://localhost:11434/v1".into(),
             api_key: String::new(),
@@ -116,6 +124,7 @@ impl Default for Config {
             port: 18733,
             voice_enabled: true,
             voice_preload: false,
+            voice_model: crate::voice::DEFAULT_VOICE_MODEL.into(),
             voice_lang: "cs".into(),
             mic_device: String::new(),
             notify_only_background: false,

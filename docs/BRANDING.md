@@ -18,7 +18,7 @@ branding/
 
    ```toml
    name    = "My Company"                  # shown at the top of the window
-   tagline = "Local universal translator"  # shown in About
+   tagline = "InterGalactic Multi-Purpose-Entity Know-It-All. (Just like your tchyne)"      # shown in About
    accent  = "#F53D05"                     # main colour of buttons (6 characters after #)
    vendor  = "Prepared for My Company"     # optional line in About
    website = "https://www.example.com"
@@ -31,11 +31,11 @@ branding/
 
 * PNG, **square**, at least 256 × 256 pixels.
 * **Transparent background** (the app is dark by default). A logo with a white background will show a white box.
-* Simple marks work best; the logo is shown small (about 26 px) in the top bar and in the tray.
+* Simple marks work best; the logo is shown small (about 26 px) at the start of the tab bar.
 
 ## What changes
 
-Name in the top bar, window title and tray · logo in the top bar, window icon, tray icon and *About* · button/selection colour · the "Prepared for" line in *About*.
+Name in the top bar, window title and tray · logo at the start of the tab bar and in *About* (the window, taskbar and tray icon always stays the Txyne "T") · button/selection colour · the "Prepared for" line in *About*.
 
 ## Privacy note
 

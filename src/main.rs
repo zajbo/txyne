@@ -1,8 +1,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-//! Txyne – lightweight universal translator powered by local LLMs.
+//! Txyne – InterGalactic Multi-Purpose-Entity Know-It-All: a lightweight helper powered by local LLMs (translation, voice input).
 
 mod app;
 mod brand;
+mod canary;
 mod config;
 mod download;
 mod engine;
