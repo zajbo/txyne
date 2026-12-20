@@ -4,7 +4,7 @@
 
 # Txyne
 
-### Multi-Purpose-Entity
+### InterGalactic Multi-Purpose-Entity Know-It-All. (Just like your tchyne)
 
 **A tiny helper that runs on your own computer. Today it translates and turns speech into text.**
 Select text anywhere, press **Ctrl+Alt+T**, read the translation. Nothing is sent to the cloud.
@@ -110,7 +110,7 @@ You do everything on the GitHub website, nothing to install. It takes about 15 m
 2. **Fill in the settings.** Paste this and change the text in quotes:
    ```toml
    name    = "My Company"            # shown in the top bar, window title and tray
-   tagline = "Multi-Purpose-Entity"  # shown in About
+   tagline = "InterGalactic Multi-Purpose-Entity Know-It-All. (Just like your tchyne)"  # shown in About
    accent  = "#F53D05"               # main colour of buttons (# and 6 characters)
    vendor  = "Prepared for My Company"  # optional line in About, may stay ""
    website = "https://www.example.com"

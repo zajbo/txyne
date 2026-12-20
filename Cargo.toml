@@ -3,7 +3,7 @@ name = "txyne"
 version = "0.2.0"
 edition = "2024"
 license = "MIT"
-description = "Txyne – Multi-Purpose-Entity: a lightweight helper powered by local LLMs (translation, voice input)"
+description = "Txyne – InterGalactic Multi-Purpose-Entity Know-It-All: a lightweight helper powered by local LLMs (translation, voice input)"
 
 [[bin]]
 name = "txyne"

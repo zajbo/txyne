@@ -4,7 +4,7 @@
 
 # Txyne
 
-### Multi-Purpose-Entity
+### InterGalactic Multi-Purpose-Entity Know-It-All. (Just like your tchyne)
 
 **Malý pomocník, který běží přímo ve vašem počítači. Zatím umí překládat a převádět řeč na text.**
 Označte text kdekoli, stiskněte **Ctrl+Alt+T** a přečtěte si překlad. Nic se neposílá na internet.
@@ -99,7 +99,7 @@ Všechno uděláte na webu GitHubu, nic se neinstaluje. Zabere to asi 15 minut.
 2. **Vyplňte nastavení.** Vložte tento text a přepište, co je v uvozovkách:
    ```toml
    name    = "Moje firma"            # nahoře v okně, v titulku a v liště
-   tagline = "Multi-Purpose-Entity"  # v About
+   tagline = "InterGalactic Multi-Purpose-Entity Know-It-All. (Just like your tchyne)"  # v About
    accent  = "#F53D05"               # hlavní barva tlačítek (# a 6 znaků)
    vendor  = "Prepared for Moje firma"  # nepovinný řádek v About, může zůstat ""
    website = "https://www.example.com"

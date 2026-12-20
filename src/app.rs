@@ -1252,8 +1252,8 @@ impl TxyneApp {
             );
 
             section(ui, "Appearance");
-            ui.label("Theme");
-            ui.indent("theme", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Theme");
                 for (v, l) in [("dark", "Dark"), ("light", "Light"), ("system", "System")] {
                     changed |= ui.radio_value(&mut self.cfg.theme, v.to_string(), l).changed();
                 }
@@ -1340,9 +1340,11 @@ impl TxyneApp {
                     .small(),
             );
             let installed = voice::is_installed(&self.cfg.voice_model);
+            // Name typed in the field but not applied yet.
+            let edited_spec = voice::normalize_spec(&self.voice_model_edit).filter(|n| *n != self.cfg.voice_model);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(if installed { "✔ voice model installed" } else { "voice model not installed" })
+                    RichText::new(if edited_spec.is_some() { "new model typed – not applied yet" } else if installed { "✔ voice model installed" } else { "voice model not installed" })
                         .weak()
                         .small(),
                 );
@@ -1350,18 +1352,37 @@ impl TxyneApp {
                     Some(p) if !p.finished.load(Ordering::Relaxed) => {
                         bar(ui, p.fraction(), 260.0, p.label());
                     }
-                    Some(p) if p.error().is_some() => {
+                    Some(p) if p.error().is_some() && edited_spec.is_none() => {
                         err_label(ui, p.error().unwrap());
                         if ui.small_button("Retry").clicked() {
                             self.start_voice_install();
                         }
                     }
-                    _ if !installed => {
-                        if ui.small_button("⬇ Download").clicked() {
-                            self.start_voice_install();
+                    _ if !installed || edited_spec.is_some() => {
+                        // Downloads what is in the field (applying it first), not only the saved model.
+                        let target = edited_spec.clone().unwrap_or_else(|| self.cfg.voice_model.clone());
+                        let already = voice::is_installed(&target);
+                        let label = if already { "Use this model".to_string() } else { format!("⬇ Download {}", voice::display_name(&target)) };
+                        if ui.button(label).clicked() {
+                            if edited_spec.is_some() {
+                                self.cfg.voice_model = target.clone();
+                                self.voice_model_edit = target.clone();
+                                self.transcriber.unload();
+                                self.voice_dl = None;
+                                changed = true;
+                            }
+                            if !already {
+                                self.start_voice_install();
+                            }
                         }
                     }
                     _ => {}
+                }
+                // A download that ended without error but left an incomplete install.
+                if let Some(p) = &self.voice_dl {
+                    if p.finished.load(Ordering::Relaxed) && p.error().is_none() && !installed && edited_spec.is_none() {
+                        err_label(ui, "Download finished, but the model is not complete. Press Download again.");
+                    }
                 }
             });
         });

@@ -1,5 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-//! Txyne – Multi-Purpose-Entity: a lightweight helper powered by local LLMs (translation, voice input).
+//! Txyne – InterGalactic Multi-Purpose-Entity Know-It-All: a lightweight helper powered by local LLMs (translation, voice input).
 
 mod app;
 mod brand;

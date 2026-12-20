@@ -18,7 +18,7 @@ branding/
 
    ```toml
    name    = "My Company"                  # shown at the top of the window
-   tagline = "Multi-Purpose-Entity"      # shown in About
+   tagline = "InterGalactic Multi-Purpose-Entity Know-It-All. (Just like your tchyne)"      # shown in About
    accent  = "#F53D05"                     # main colour of buttons (6 characters after #)
    vendor  = "Prepared for My Company"     # optional line in About
    website = "https://www.example.com"
