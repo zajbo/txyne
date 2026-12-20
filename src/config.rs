@@ -76,6 +76,8 @@ pub struct Config {
     // --- voice ---
     pub voice_enabled: bool,
     pub voice_preload: bool,
+    /// Hugging Face repo of the speech model ("owner/repo" or "owner/repo@revision").
+    pub voice_model: String,
     /// Language spoken into the microphone (Canary needs a hint).
     pub voice_lang: String,
     /// Input device name; empty = system default.
@@ -116,6 +118,7 @@ impl Default for Config {
             port: 18733,
             voice_enabled: true,
             voice_preload: false,
+            voice_model: crate::voice::DEFAULT_VOICE_MODEL.into(),
             voice_lang: "cs".into(),
             mic_device: String::new(),
             notify_only_background: false,

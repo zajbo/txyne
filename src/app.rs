@@ -94,7 +94,7 @@ pub struct TxyneApp {
     update_prog: Option<Arc<Progress>>,
     online_rx: Option<Receiver<Result<Vec<models::Suggestion>, String>>>,
     online: Option<Result<Vec<models::Suggestion>, String>>,
-    custom_pattern: String,
+    voice_model_edit: String,
     api_models: Arc<Mutex<Result<Vec<String>, String>>>,
     api_filter: String,
     confirm_delete: Option<String>,
@@ -210,7 +210,7 @@ impl TxyneApp {
             update_prog: None,
             online_rx: None,
             online: None,
-            custom_pattern: "Q4_K_M".into(),
+            voice_model_edit: String::new(),
             api_models: Arc::new(Mutex::new(Ok(Vec::new()))),
             api_filter: String::new(),
             confirm_delete: None,
@@ -221,12 +221,13 @@ impl TxyneApp {
             stt_ms: 0,
             quitting: false,
         };
+        app.voice_model_edit = app.cfg.voice_model.clone();
         app.apply_hotkey();
         app.check_update();
-        if app.cfg.voice_enabled && app.cfg.voice_preload && voice::is_installed() {
-            let t = app.transcriber.clone();
+        if app.cfg.voice_enabled && app.cfg.voice_preload && voice::is_installed(&app.cfg.voice_model) {
+            let (t, spec) = (app.transcriber.clone(), app.cfg.voice_model.clone());
             std::thread::spawn(move || {
-                let _ = t.load();
+                let _ = t.load(&spec);
             });
         }
         if app.cfg.start_hidden {
@@ -682,7 +683,7 @@ impl TxyneApp {
         if !self.cfg.voice_enabled {
             return;
         }
-        if !voice::is_installed() {
+        if !voice::is_installed(&self.cfg.voice_model) {
             match &self.voice_dl {
                 Some(p) if !p.finished.load(Ordering::Relaxed) => {
                     ui.add(egui::ProgressBar::new(p.fraction()).desired_width(180.0).text(p.label()));
@@ -694,7 +695,7 @@ impl TxyneApp {
                     }
                 }
                 _ => {
-                    if ui.button("🎤 Enable voice input (~1 GB)").on_hover_text("Downloads Canary 1B v2 + ONNX Runtime").clicked() {
+                    if ui.button("🎤 Enable voice input (~1 GB)").on_hover_text(format!("Downloads {} + ONNX Runtime", voice::display_name(&self.cfg.voice_model))).clicked() {
                         self.start_voice_install();
                     }
                 }
@@ -732,9 +733,9 @@ impl TxyneApp {
         if clicked && !recording && !transcribing {
             if !self.transcriber.is_loaded() {
                 // warm up model while the user speaks
-                let t = self.transcriber.clone();
+                let (t, spec) = (self.transcriber.clone(), self.cfg.voice_model.clone());
                 std::thread::spawn(move || {
-                    let _ = t.load();
+                    let _ = t.load(&spec);
                 });
             }
             let ctx = self.ctx.clone();
@@ -748,6 +749,7 @@ impl TxyneApp {
             let t = self.transcriber.clone();
             let ctx = self.ctx.clone();
             let lang = self.cfg.voice_lang.clone();
+            let spec = self.cfg.voice_model.clone();
             std::thread::spawn(move || {
                 let r = rec.stop().and_then(|s| {
                     if s.len() < 16_000 / 4 {
@@ -756,7 +758,7 @@ impl TxyneApp {
                     if voice::is_silent(&s) {
                         anyhow::bail!("The microphone delivers silence. Check Windows Settings → Privacy → Microphone (allow desktop apps) and pick the right device in Settings → Voice input");
                     }
-                    t.transcribe(&s, &lang)
+                    t.transcribe(&spec, &s, &lang)
                 });
                 let _ = tx.send(r);
                 ctx.request_repaint();
@@ -771,9 +773,10 @@ impl TxyneApp {
         let p = Progress::new("Preparing voice…");
         self.voice_dl = Some(p.clone());
         let ctx = self.ctx.clone();
+        let spec = self.cfg.voice_model.trim().to_string();
         std::thread::spawn(move || {
             let p2 = p.clone();
-            let h = std::thread::spawn(move || voice::install(p2));
+            let h = std::thread::spawn(move || voice::install(spec, p2));
             while !h.is_finished() {
                 ctx.request_repaint();
                 std::thread::sleep(Duration::from_millis(250));
@@ -823,8 +826,7 @@ impl TxyneApp {
                 }
             }
 
-            ui.add_space(10.0);
-            ui.heading("Best translation models for this computer (online)");
+            section(ui, "Best translation models for this computer (online)");
             ui.label(RichText::new("Searches Hugging Face for popular GGUF translation models and keeps the 3 that fit your CPU/RAM/memory speed.").weak().small());
             if self.hw.is_none() {
                 ui.label(RichText::new("Run the hardware test above first.").weak());
@@ -877,21 +879,23 @@ impl TxyneApp {
                 None => {}
             }
 
-            ui.add_space(6.0);
+            section(ui, "Download any model from Hugging Face");
+            ui.label(RichText::new("Paste the full repo name as shown on Hugging Face. Txyne picks Q4_K_M automatically; add :Q8_0 (or another quantization) to choose one.").weak().small());
+            ui.add_space(4.0);
+            let parsed = models::parse_hf_input(&self.custom_repo);
             ui.horizontal(|ui| {
-                ui.label("Custom HF repo:");
-                ui.add(egui::TextEdit::singleline(&mut self.custom_repo).hint_text("owner/Model-GGUF").desired_width(260.0));
-                ui.label("file contains:");
-                ui.add(egui::TextEdit::singleline(&mut self.custom_pattern).desired_width(80.0));
-                if ui.add_enabled(self.custom_repo.contains('/'), egui::Button::new("⬇ Download")).clicked() {
-                    self.start_model_download(self.custom_repo.trim().to_string(), self.custom_pattern.trim().to_string());
+                let r = ui.add(egui::TextEdit::singleline(&mut self.custom_repo).hint_text("e.g. tencent/Hy-MT3-7B-GGUF").desired_width(420.0));
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui.add_enabled(parsed.is_some(), egui::Button::new("⬇ Download")).clicked() || enter) && parsed.is_some() {
+                    let (repo, pattern) = parsed.clone().unwrap();
+                    self.start_model_download(repo, pattern);
+                    self.custom_repo.clear();
                 }
             });
 
             // Active downloads
             if !self.downloads.is_empty() {
-                ui.add_space(8.0);
-                ui.heading("Downloads");
+                section(ui, "Downloads");
                 let mut remove = None;
                 for (i, (repo, p)) in self.downloads.iter().enumerate() {
                     ui.horizontal(|ui| {
@@ -920,7 +924,7 @@ impl TxyneApp {
                 }
             }
 
-            ui.add_space(10.0);
+            section_line(ui);
             ui.horizontal(|ui| {
                 ui.heading("Downloaded models");
                 if ui.small_button("⟳").clicked() {
@@ -1016,11 +1020,10 @@ impl TxyneApp {
         let mut changed = false;
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.heading("Translation engine");
-            ui.horizontal(|ui| {
-                changed |= ui.radio_value(&mut self.cfg.backend, Backend::Local, "Own engine (llama.cpp, runs locally)").changed();
-                changed |= ui.radio_value(&mut self.cfg.backend, Backend::Api, "API endpoint (Ollama, LM Studio, OpenAI-compatible)").changed();
-            });
             ui.add_space(4.0);
+            changed |= ui.radio_value(&mut self.cfg.backend, Backend::Local, "Own engine (llama.cpp, runs locally)").changed();
+            changed |= ui.radio_value(&mut self.cfg.backend, Backend::Api, "API endpoint (Ollama, LM Studio, OpenAI-compatible)").changed();
+            ui.add_space(8.0);
             match self.cfg.backend {
                 Backend::Api => {
                     egui::Grid::new("api").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
@@ -1081,7 +1084,7 @@ impl TxyneApp {
                 Backend::Local => {
                     egui::Grid::new("local_eng").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                         ui.label("Engine build");
-                        ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
                             changed |= ui.radio_value(&mut self.cfg.engine_variant, EngineVariant::Cpu, "CPU").changed();
                             changed |= ui.radio_value(&mut self.cfg.engine_variant, EngineVariant::Vulkan, "Vulkan (GPU)").changed();
                         });
@@ -1178,8 +1181,7 @@ impl TxyneApp {
                 }
             }
 
-            ui.add_space(10.0);
-            ui.heading("Generation");
+            section(ui, "Generation");
             egui::Grid::new("gen").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 ui.label("Temperature");
                 changed |= ui.add(egui::Slider::new(&mut self.cfg.temperature, 0.0..=1.5).step_by(0.05)).changed();
@@ -1198,8 +1200,7 @@ impl TxyneApp {
                 ui.end_row();
             });
 
-            ui.add_space(10.0);
-            ui.heading("Languages");
+            section(ui, "Languages");
             ui.horizontal(|ui| {
                 ui.label("Smart pair: text in");
                 changed |= code_combo(ui, "prim", &mut self.cfg.primary_lang);
@@ -1208,16 +1209,15 @@ impl TxyneApp {
                 ui.label("(anything else goes to the primary language)");
             });
 
-            ui.add_space(10.0);
-            ui.heading("Appearance");
-            ui.horizontal(|ui| {
-                ui.label("Theme");
+            section(ui, "Appearance");
+            ui.label("Theme");
+            ui.indent("theme", |ui| {
                 for (v, l) in [("dark", "Dark"), ("light", "Light"), ("system", "System")] {
                     changed |= ui.radio_value(&mut self.cfg.theme, v.to_string(), l).changed();
                 }
             });
-            ui.add_space(8.0);
-            ui.heading("Hotkey & behaviour");
+
+            section(ui, "Hotkey & behaviour");
             ui.horizontal(|ui| {
                 ui.label("Global hotkey");
                 ui.add(egui::TextEdit::singleline(&mut self.hotkey_edit).desired_width(160.0));
@@ -1239,9 +1239,8 @@ impl TxyneApp {
             changed |= ui.checkbox(&mut self.cfg.close_to_tray, "Close button hides to tray (otherwise it quits and frees RAM)").changed();
             changed |= ui.checkbox(&mut self.cfg.hide_on_minimize, "Hide to system tray when minimized").changed();
 
-            ui.add_space(10.0);
-            ui.heading("Voice input");
-            changed |= ui.checkbox(&mut self.cfg.voice_enabled, "Enable push-to-talk (Canary 1B v2, runs on CPU)").changed();
+            section(ui, "Voice input");
+            changed |= ui.checkbox(&mut self.cfg.voice_enabled, "Enable push-to-talk (speech model runs on CPU)").changed();
             ui.horizontal(|ui| {
                 changed |= ui.checkbox(&mut self.cfg.voice_preload, "Load voice model at startup (~1.5 GB RAM, instant first use)").changed();
                 if self.transcriber.is_loaded() && ui.small_button("Unload now").clicked() {
@@ -1258,7 +1257,62 @@ impl TxyneApp {
                     }
                 });
             });
-            ui.label(RichText::new(if voice::is_installed() { "✔ voice model installed" } else { "voice model not installed (download from the 🎤 button)" }).weak().small());
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Voice model");
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.voice_model_edit)
+                        .hint_text("owner/repo, e.g. istupakov/parakeet-tdt-0.6b-v3-onnx")
+                        .desired_width(380.0),
+                );
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let norm = voice::normalize_spec(&self.voice_model_edit);
+                let edited = norm.as_deref().is_some_and(|n| n != self.cfg.voice_model);
+                if ui.add_enabled(edited, egui::Button::new("Apply")).clicked() || (enter && edited) {
+                    self.cfg.voice_model = norm.unwrap();
+                    self.voice_model_edit = self.cfg.voice_model.clone();
+                    self.transcriber.unload();
+                    self.voice_dl = None;
+                    changed = true;
+                }
+                if self.cfg.voice_model != voice::DEFAULT_VOICE_MODEL && ui.small_button("Default").clicked() {
+                    self.cfg.voice_model = voice::DEFAULT_VOICE_MODEL.into();
+                    self.voice_model_edit = self.cfg.voice_model.clone();
+                    self.transcriber.unload();
+                    self.voice_dl = None;
+                    changed = true;
+                }
+            });
+            ui.label(
+                RichText::new("Any NeMo Canary or Parakeet ONNX export from Hugging Face (onnx-asr layout). Pin a revision with @, e.g. owner/repo@v1.")
+                    .weak()
+                    .small(),
+            );
+            let installed = voice::is_installed(&self.cfg.voice_model);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(if installed { "✔ voice model installed" } else { "voice model not installed" })
+                        .weak()
+                        .small(),
+                );
+                match &self.voice_dl {
+                    Some(p) if !p.finished.load(Ordering::Relaxed) => {
+                        ui.add(egui::ProgressBar::new(p.fraction()).desired_width(260.0).text(p.label()));
+                    }
+                    Some(p) if p.error().is_some() => {
+                        ui.colored_label(Color32::LIGHT_RED, p.error().unwrap());
+                        if ui.small_button("Retry").clicked() {
+                            self.start_voice_install();
+                        }
+                    }
+                    _ if !installed => {
+                        if ui.small_button("⬇ Download").clicked() {
+                            self.start_voice_install();
+                        }
+                    }
+                    _ => {}
+                }
+            });
         });
         if changed {
             self.save();
@@ -1342,10 +1396,11 @@ impl TxyneApp {
             let engine = engine::installed_version(self.cfg.engine_variant)
                 .map(|v| format!("installed · {}", v.trim()))
                 .unwrap_or_else(|| "not installed".into());
-            let voice_state = if voice::is_installed() { "installed" } else { "not installed" };
+            let voice_state = if voice::is_installed(&self.cfg.voice_model) { "installed" } else { "not installed" };
+            let voice_name = voice::display_name(&self.cfg.voice_model);
             let rows: Vec<(&str, &str, String)> = vec![
                 ("llama.cpp", "Translation engine (own, optional)", engine),
-                ("Canary 1B v2 (int8)", "Speech-to-text model", voice_state.into()),
+                (voice_name.as_str(), "Speech-to-text model", voice_state.into()),
                 ("ONNX Runtime", "Runs the speech model on CPU", "1.24.2".into()),
                 ("transcribe-rs", "Speech-to-text library (same as Handy)", "0.3".into()),
                 ("egui / eframe", "User interface", "0.38".into()),
@@ -1528,6 +1583,20 @@ impl eframe::App for TxyneApp {
 }
 
 // ------------------------------------------------------------ helpers
+
+/// Horizontal rule with breathing room, separating sections of a tab.
+fn section_line(ui: &mut egui::Ui) {
+    ui.add_space(14.0);
+    ui.separator();
+    ui.add_space(8.0);
+}
+
+/// Starts a new section: rule + heading.
+fn section(ui: &mut egui::Ui, title: &str) {
+    section_line(ui);
+    ui.heading(title);
+    ui.add_space(4.0);
+}
 
 fn accent() -> Color32 {
     let c = crate::brand::brand().accent;

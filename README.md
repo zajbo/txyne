@@ -35,6 +35,7 @@ It translates text with an AI model that lives **on your PC**, so your texts sta
    Windows may show a blue warning *"Windows protected your PC"* because the file is not digitally signed yet. Click **More info → Run anyway**.
 3. In the app open the **Settings** tab → **Install engine**. Wait until it says *installed* (about 30 MB).
 4. Open the **Models** tab → **Test this computer**. After a moment Txyne shows up to three models that suit your computer. Click **Download** next to one of them and wait (small models take minutes, big ones longer).
+   Want a specific model? Paste its full Hugging Face name, e.g. `tencent/Hy-MT3-7B-GGUF`, into **Download any model from Hugging Face** (add `:Q8_0` to pick a quantization).
 5. Go back to **Translate**, type something and press **Ctrl+Enter**. Done! 🎉
 
 > Already have **Ollama** or **LM Studio**? In *Settings* choose *API endpoint* and paste its address. You can skip steps 3 and 4.
@@ -80,7 +81,7 @@ Txyne can carry **your** name, logo and colour. Details (also for non-technical 
 
 ## Under the hood
 
-Rust · [egui](https://github.com/emilk/egui) · [llama.cpp](https://github.com/ggml-org/llama.cpp) · [transcribe-rs](https://github.com/cjpais/transcribe-rs) with NVIDIA Canary 1B v2 (same stack as [Handy](https://github.com/cjpais/Handy)) · ONNX Runtime · whatlang. The full list with versions is in the app (*About*).
+Rust · [egui](https://github.com/emilk/egui) · [llama.cpp](https://github.com/ggml-org/llama.cpp) · [transcribe-rs](https://github.com/cjpais/transcribe-rs) with NVIDIA Canary 1B v2 by default, or any Canary/Parakeet ONNX model you set in *Settings → Voice input* (same stack as [Handy](https://github.com/cjpais/Handy)) · ONNX Runtime · whatlang. The full list with versions is in the app (*About*).
 
 ## Roadmap
 

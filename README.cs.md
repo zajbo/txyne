@@ -35,6 +35,7 @@ Překládá pomocí umělé inteligence, která běží **ve vašem počítači*
    Windows může ukázat modré varování *„Počítač byl chráněn“*, protože soubor ještě není digitálně podepsaný. Klikněte na **Další informace → Přesto spustit**.
 3. V programu otevřete záložku **Settings** → **Install engine**. Počkejte, až se objeví *installed* (asi 30 MB).
 4. Otevřete záložku **Models** → **Test this computer**. Za chvíli se ukážou až tři modely vhodné pro váš počítač. U jednoho klikněte na **Download** a počkejte (malé modely minuty, velké déle).
+   Chcete konkrétní model? Vložte jeho celý název z Hugging Face, např. `tencent/Hy-MT3-7B-GGUF`, do pole **Download any model from Hugging Face** (pro jinou kvantizaci přidejte `:Q8_0`).
 5. Vraťte se na **Translate**, napište větu a stiskněte **Ctrl+Enter**. Hotovo! 🎉
 
 > Máte už **Ollamu** nebo **LM Studio**? V *Settings* zvolte *API endpoint* a vložte jeho adresu. Kroky 3 a 4 přeskočíte.
