@@ -14,4 +14,6 @@ fn main() {
         }
         fs::copy(&from, out.join(f)).unwrap();
     }
+    // The app icon (window title bar, taskbar, tray) is always the Txyne "T", whatever the branding.
+    fs::copy("branding/default/logo.png", out.join("app_icon.png")).unwrap();
 }

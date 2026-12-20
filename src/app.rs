@@ -1670,7 +1670,7 @@ fn setup_style(ctx: &egui::Context) {
 }
 
 fn icon_rgba(size: u32) -> Vec<u8> {
-    crate::brand::logo_scaled(size)
+    crate::brand::app_icon_scaled(size)
 }
 
 pub fn window_icon() -> egui::IconData {

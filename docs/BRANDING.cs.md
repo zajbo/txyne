@@ -31,11 +31,11 @@ branding/
 
 * PNG, **čtvercové**, alespoň 256 × 256 pixelů.
 * **Průhledné pozadí** (program je výchozně tmavý). Logo s bílým pozadím ukáže bílý čtverec.
-* Nejlépe jednoduchá značka, logo se zobrazuje malé (asi 26 px) nahoře a v liště.
+* Nejlépe jednoduchá značka, logo se zobrazuje malé (asi 26 px) na začátku řádku se záložkami.
 
 ## Co se změní
 
-Jméno nahoře, v titulku okna a v liště · logo nahoře, v ikoně okna, v liště a v *About* · barva tlačítek a výběru · řádek „Prepared for“ v *About*.
+Jméno nahoře, v titulku okna a v liště · logo na začátku řádku se záložkami a v *About* (ikona okna, hlavního panelu a lišty zůstává vždy „T“ Txyne) · barva tlačítek a výběru · řádek „Prepared for“ v *About*.
 
 ## Poznámka k soukromí
 

@@ -31,11 +31,11 @@ branding/
 
 * PNG, **square**, at least 256 × 256 pixels.
 * **Transparent background** (the app is dark by default). A logo with a white background will show a white box.
-* Simple marks work best; the logo is shown small (about 26 px) in the top bar and in the tray.
+* Simple marks work best; the logo is shown small (about 26 px) at the start of the tab bar.
 
 ## What changes
 
-Name in the top bar, window title and tray · logo in the top bar, window icon, tray icon and *About* · button/selection colour · the "Prepared for" line in *About*.
+Name in the top bar, window title and tray · logo at the start of the tab bar and in *About* (the window, taskbar and tray icon always stays the Txyne "T") · button/selection colour · the "Prepared for" line in *About*.
 
 ## Privacy note
 
