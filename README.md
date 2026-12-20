@@ -73,6 +73,29 @@ Open **About** → *Components and updates*. Each part that can be updated on it
 
 The other libraries are built into the program and update together with it.
 
+## Voice models (speech to text)
+
+Txyne turns speech into text with a model you can choose in **Settings → Voice input → Voice model**. The default works for Czech and 24 other European languages, you do not have to change anything.
+
+**Important:** type the model name **including the ending `@onnx-asr-v0.13`**. Without it Txyne downloads a newer version of the model that it cannot read yet, and nothing gets recognised.
+
+Models that work (copy the whole line):
+
+| Model | Languages |
+|---|---|
+| `istupakov/canary-1b-v2-onnx@onnx-asr-v0.13` (default) | Czech, Slovak, English, German, Polish + 20 more European |
+| `istupakov/parakeet-tdt-0.6b-v3-onnx@onnx-asr-v0.13` | the same 25 European languages, faster |
+| `istupakov/parakeet-tdt-0.6b-v2-onnx@onnx-asr-v0.13` | English only, very fast |
+| `istupakov/canary-1b-flash-onnx@onnx-asr-v0.13` | English, German, Spanish, French |
+| `istupakov/canary-180m-flash-onnx@onnx-asr-v0.13` | English, German, Spanish, French, small |
+
+**How to find other models on Hugging Face**
+
+1. Open [huggingface.co/istupakov](https://huggingface.co/istupakov?search_models=onnx) (the author who exports these models in the format Txyne understands).
+2. Only names with **canary** or **parakeet-tdt** work. Whisper, GigaAM, parakeet-ctc and anything ending in **GGUF** (what Handy uses) do not.
+3. Open the model, click **Files and versions** and switch the branch menu from *main* to **onnx-asr-v0.13**. If that version exists and you see `encoder-model…onnx`, `decoder-model…onnx` or `decoder_joint-model…onnx` and `vocab.txt`, the model will work.
+4. Paste it into Txyne as `author/model-name@onnx-asr-v0.13`, click **Apply**, then **Download**.
+
 ## Your data
 
 Everything is stored in two folders: `%LOCALAPPDATA%\Txyne` (engine, models) and `%APPDATA%\Txyne` (settings). Delete them to remove all traces. Texts are never uploaded. The only internet traffic is downloading models/engine and checking for updates.

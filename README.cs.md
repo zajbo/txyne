@@ -62,6 +62,29 @@ Otevřete **About** → *Components and updates*. Každá součást, kterou jde 
 
 Ostatní knihovny jsou součástí programu a aktualizují se spolu s ním.
 
+## Hlasové modely (řeč na text)
+
+Txyne převádí řeč na text modelem, který si vyberete v **Settings → Voice input → Voice model**. Výchozí model umí češtinu a dalších 24 evropských jazyků, nemusíte nic měnit.
+
+**Důležité:** název modelu pište **včetně koncovky `@onnx-asr-v0.13`**. Bez ní Txyne stáhne novější verzi modelu, kterou zatím neumí přečíst, a nic se nerozpozná.
+
+Modely, které fungují (zkopírujte celý řádek):
+
+| Model | Jazyky |
+|---|---|
+| `istupakov/canary-1b-v2-onnx@onnx-asr-v0.13` (výchozí) | čeština, slovenština, angličtina, němčina, polština a dalších 20 evropských |
+| `istupakov/parakeet-tdt-0.6b-v3-onnx@onnx-asr-v0.13` | stejných 25 evropských jazyků, rychlejší |
+| `istupakov/parakeet-tdt-0.6b-v2-onnx@onnx-asr-v0.13` | jen angličtina, velmi rychlý |
+| `istupakov/canary-1b-flash-onnx@onnx-asr-v0.13` | angličtina, němčina, španělština, francouzština |
+| `istupakov/canary-180m-flash-onnx@onnx-asr-v0.13` | angličtina, němčina, španělština, francouzština, malý |
+
+**Jak najít další modely na Hugging Face**
+
+1. Otevřete [huggingface.co/istupakov](https://huggingface.co/istupakov?search_models=onnx) (autor, který modely převádí do formátu, kterému Txyne rozumí).
+2. Fungují jen názvy s **canary** nebo **parakeet-tdt**. Whisper, GigaAM, parakeet-ctc a nic s koncovkou **GGUF** (to používá Handy) nefunguje.
+3. Otevřete model, klikněte na **Files and versions** a v nabídce větví přepněte z *main* na **onnx-asr-v0.13**. Pokud tato verze existuje a vidíte soubory `encoder-model…onnx`, `decoder-model…onnx` nebo `decoder_joint-model…onnx` a `vocab.txt`, model bude fungovat.
+4. Vložte ho do Txyne jako `autor/nazev-modelu@onnx-asr-v0.13`, klikněte na **Apply** a pak **Download**.
+
 ## Vaše data
 
 Vše je ve dvou složkách: `%LOCALAPPDATA%\Txyne` (engine, modely) a `%APPDATA%\Txyne` (nastavení). Smažete je a po programu nic nezůstane. Texty se nikam neposílají. Internet se používá jen ke stažení modelů a enginu a ke kontrole aktualizací.

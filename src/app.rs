@@ -1327,6 +1327,10 @@ impl TxyneApp {
                     changed = true;
                 }
             });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Always keep the ending @onnx-asr-v0.13.").small().color(accent()));
+                ui.hyperlink_to(RichText::new("Find voice models on Hugging Face").small(), "https://huggingface.co/istupakov?search_models=onnx");
+            });
             if voice::last_recording_path().exists() && ui.small_button("▶ Play last recording").on_hover_text("What the speech model heard (16 kHz mono)").clicked() {
                 open_path(&voice::last_recording_path());
             }
