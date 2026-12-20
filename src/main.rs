@@ -2,6 +2,7 @@
 //! Txyne – lightweight universal translator powered by local LLMs.
 
 mod app;
+mod brand;
 mod config;
 mod download;
 mod engine;
@@ -9,23 +10,29 @@ mod hw;
 mod lang;
 mod llm;
 mod models;
+mod update;
 mod platform;
 mod voice;
 
 fn main() -> eframe::Result<()> {
+    update::cleanup_old();
+    // After an update/rollback the previous process may still be shutting down.
+    if std::env::args().any(|a| a == "--restarted") {
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+    }
     if !platform::single_instance() {
         platform::activate_other_instance();
         return Ok(());
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Txyne")
+            .with_title(brand::brand().name.clone())
             .with_inner_size([980.0, 560.0])
             .with_min_inner_size([640.0, 360.0])
             .with_icon(app::window_icon()),
         ..Default::default()
     };
-    let r = eframe::run_native("Txyne", options, Box::new(|cc| Ok(Box::new(app::TxyneApp::new(cc)))));
+    let r = eframe::run_native(&brand::brand().name, options, Box::new(|cc| Ok(Box::new(app::TxyneApp::new(cc)))));
     // Make sure no helper thread (tray, hotkey, downloads) keeps the process alive after the window closes.
     if r.is_ok() {
         std::process::exit(0);

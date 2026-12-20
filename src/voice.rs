@@ -154,13 +154,13 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    pub fn start(wake: impl Fn() + Send + 'static) -> Self {
+    pub fn start(device: String, wake: impl Fn() + Send + 'static) -> Self {
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let (done_tx, done_rx) = mpsc::channel();
         let level = Arc::new(Mutex::new(0.0f32));
         let lvl = level.clone();
         std::thread::spawn(move || {
-            let r = record(stop_rx, lvl, wake);
+            let r = record(&device, stop_rx, lvl, wake);
             let _ = done_tx.send(r);
         });
         Self { stop_tx, done_rx, level }
@@ -175,14 +175,29 @@ impl Recorder {
     }
 }
 
+/// Names of the available input devices.
+pub fn input_devices() -> Vec<String> {
+    cpal::default_host()
+        .input_devices()
+        .map(|d| d.filter_map(|d| d.description().ok().map(|x| x.name().to_string())).collect())
+        .unwrap_or_default()
+}
+
 fn record(
+    device: &str,
     stop_rx: mpsc::Receiver<()>,
     level: Arc<Mutex<f32>>,
     wake: impl Fn(),
 ) -> anyhow::Result<Vec<f32>> {
     let host = cpal::default_host();
-    let dev = host
-        .default_input_device()
+    let dev = (!device.is_empty())
+        .then(|| {
+            host.input_devices()
+                .ok()?
+                .find(|d| d.description().map(|x| x.name() == device).unwrap_or(false))
+        })
+        .flatten()
+        .or_else(|| host.default_input_device())
         .ok_or_else(|| anyhow::anyhow!("No microphone found"))?;
     let sup = dev.default_input_config()?;
     let fmt = sup.sample_format();
@@ -249,7 +264,20 @@ fn record(
     }
     drop(stream);
     let raw = std::mem::take(&mut *buf.lock().unwrap());
-    Ok(resample(&raw, rate, 16_000))
+    let mut out = resample(&raw, rate, 16_000);
+    // Quiet microphones: normalise to ~0.7 peak (only if there is some signal at all).
+    let peak = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    if peak > 0.003 && peak < 0.5 {
+        let g = 0.7 / peak;
+        out.iter_mut().for_each(|s| *s *= g);
+    }
+    Ok(out)
+}
+
+/// Peak amplitude of raw (un-normalised) audio is lost after normalisation, so detect silence here:
+/// returns true if the recording is essentially digital silence.
+pub fn is_silent(samples: &[f32]) -> bool {
+    samples.iter().fold(0.0f32, |m, s| m.max(s.abs())) < 0.003
 }
 
 /// Linear resampling – plenty for speech.

@@ -8,6 +8,7 @@ use crate::lang;
 use crate::llm::{self, LlmEvent};
 use crate::models;
 use crate::platform;
+use crate::update;
 use crate::voice::{self, Recorder, Transcriber};
 use egui::{Color32, RichText};
 use global_hotkey::{hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -28,6 +29,7 @@ enum Tab {
     Translate,
     Models,
     Settings,
+    About,
 }
 
 pub struct Shared {
@@ -86,6 +88,10 @@ pub struct TxyneApp {
     voice_dl: Option<Arc<Progress>>,
     local: Vec<models::LocalModel>,
     custom_repo: String,
+    logo: Option<egui::TextureHandle>,
+    latest_rx: Option<Receiver<Result<update::Release, String>>>,
+    latest: Option<Result<update::Release, String>>,
+    update_prog: Option<Arc<Progress>>,
     online_rx: Option<Receiver<Result<Vec<models::Suggestion>, String>>>,
     online: Option<Result<Vec<models::Suggestion>, String>>,
     custom_pattern: String,
@@ -198,6 +204,10 @@ impl TxyneApp {
             voice_dl: None,
             local: models::local_models(),
             custom_repo: String::new(),
+            logo: None,
+            latest_rx: None,
+            latest: None,
+            update_prog: None,
             online_rx: None,
             online: None,
             custom_pattern: "Q4_K_M".into(),
@@ -212,6 +222,7 @@ impl TxyneApp {
             quitting: false,
         };
         app.apply_hotkey();
+        app.check_update();
         if app.cfg.voice_enabled && app.cfg.voice_preload && voice::is_installed() {
             let t = app.transcriber.clone();
             std::thread::spawn(move || {
@@ -472,7 +483,29 @@ impl TxyneApp {
         self.engine.tick(&self.cfg);
     }
 
+    fn check_update(&mut self) {
+        let (tx, rx) = channel();
+        self.latest_rx = Some(rx);
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(update::latest().map_err(|e| e.to_string()));
+            ctx.request_repaint();
+        });
+    }
+
     fn poll_misc(&mut self) {
+        if let Some(rx) = &self.latest_rx {
+            if let Ok(r) = rx.try_recv() {
+                self.latest = Some(r);
+                self.latest_rx = None;
+            }
+        }
+        if self.update_prog.as_ref().map(|p| p.finished.load(Ordering::Relaxed)).unwrap_or(false) {
+            // New exe is already running (or about to) – quit this instance.
+            self.update_prog = None;
+            self.quitting = true;
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         if let Some(rx) = &self.online_rx {
             if let Ok(r) = rx.try_recv() {
                 self.online = Some(r);
@@ -498,7 +531,7 @@ impl TxyneApp {
                         self.input.push_str(&text);
                         self.focus_input = true;
                     }
-                    Ok(_) => {}
+                    Ok(_) => self.error = Some("Voice: no speech recognised – speak closer to the microphone, or check the language next to the 🎤 button".into()),
                     Err(e) => self.error = Some(format!("Voice: {e}")),
                 }
             }
@@ -595,7 +628,7 @@ impl TxyneApp {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     egui::ScrollArea::vertical().id_salt("in").max_height(pane_h - 16.0).show(ui, |ui| {
                         let te = egui::TextEdit::multiline(&mut self.input)
-                            .hint_text("Type, paste, or hold 🎤 and speak…")
+                            .hint_text("Type, paste, or click 🎤 and speak…")
                             .desired_width(f32::INFINITY)
                             .desired_rows(((pane_h - 20.0) / 18.0) as usize)
                             .frame(egui::Frame::NONE);
@@ -705,7 +738,7 @@ impl TxyneApp {
                 });
             }
             let ctx = self.ctx.clone();
-            self.recorder = Some(Recorder::start(move || ctx.request_repaint()));
+            self.recorder = Some(Recorder::start(self.cfg.mic_device.clone(), move || ctx.request_repaint()));
         }
         if clicked && recording {
             let rec = self.recorder.take().unwrap();
@@ -718,7 +751,10 @@ impl TxyneApp {
             std::thread::spawn(move || {
                 let r = rec.stop().and_then(|s| {
                     if s.len() < 16_000 / 4 {
-                        return Ok(String::new()); // < 250 ms, ignore
+                        anyhow::bail!("Recording too short ({} ms) – click once to start and once to stop", s.len() / 16);
+                    }
+                    if voice::is_silent(&s) {
+                        anyhow::bail!("The microphone delivers silence. Check Windows Settings → Privacy → Microphone (allow desktop apps) and pick the right device in Settings → Voice input");
                     }
                     t.transcribe(&s, &lang)
                 });
@@ -1212,11 +1248,131 @@ impl TxyneApp {
                     self.transcriber.unload();
                 }
             });
+            ui.horizontal(|ui| {
+                ui.label("Microphone");
+                let cur = if self.cfg.mic_device.is_empty() { "System default".to_string() } else { self.cfg.mic_device.clone() };
+                egui::ComboBox::from_id_salt("mic_dev").width(320.0).selected_text(cur).show_ui(ui, |ui| {
+                    changed |= ui.selectable_value(&mut self.cfg.mic_device, String::new(), "System default").changed();
+                    for d in voice::input_devices() {
+                        changed |= ui.selectable_value(&mut self.cfg.mic_device, d.clone(), d).changed();
+                    }
+                });
+            });
             ui.label(RichText::new(if voice::is_installed() { "✔ voice model installed" } else { "voice model not installed (download from the 🎤 button)" }).weak().small());
         });
         if changed {
             self.save();
         }
+    }
+
+    // ------------------------------------------------------------ About
+
+    fn ui_about(&mut self, ui: &mut egui::Ui) {
+        let b = crate::brand::brand();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(t) = &self.logo {
+                    ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(56.0, 56.0)));
+                }
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&b.name).heading().strong());
+                    ui.label(format!("Version {}", update::VERSION));
+                    if !b.tagline.is_empty() {
+                        ui.label(RichText::new(&b.tagline).weak());
+                    }
+                    if !b.vendor.is_empty() {
+                        ui.label(RichText::new(&b.vendor).weak().small());
+                    }
+                });
+            });
+            ui.add_space(10.0);
+            ui.heading("Updates");
+
+            if let Some(p) = &self.update_prog {
+                if let Some(e) = p.error() {
+                    ui.colored_label(Color32::LIGHT_RED, e);
+                    if ui.button("OK").clicked() {
+                        self.update_prog = None;
+                    }
+                } else {
+                    ui.add(egui::ProgressBar::new(p.fraction()).desired_width(360.0).text(p.label()));
+                }
+            } else if self.latest_rx.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Checking for updates…");
+                });
+            } else {
+                let latest = self.latest.as_ref().and_then(|r| r.as_ref().ok());
+                match update::decide(latest) {
+                    update::Action::Upgrade(r) => {
+                        let r_notes: String = r.notes.lines().take(6).collect::<Vec<_>>().join("\n");
+                        if ui.add(egui::Button::new(RichText::new(format!("⬆ New version {}", r.version)).strong().color(Color32::WHITE)).fill(accent())).clicked() {
+                            let p = Progress::new("Starting…");
+                            self.update_prog = Some(p.clone());
+                            std::thread::spawn(move || update::upgrade(r, p));
+                        }
+                        ui.label(RichText::new("The current version is kept, so you can roll back.").weak().small());
+                        if !r_notes.is_empty() {
+                            ui.label(RichText::new(r_notes).weak().small());
+                        }
+                    }
+                    update::Action::Rollback(v) => {
+                        if ui.button(format!("↩ Rollback to {v}")).clicked() {
+                            let p = Progress::new("Starting…");
+                            self.update_prog = Some(p.clone());
+                            std::thread::spawn(move || update::rollback(v, p));
+                        }
+                        ui.label(RichText::new("You are on the latest version.").weak().small());
+                    }
+                    update::Action::UpToDate => {
+                        ui.add_enabled(false, egui::Button::new("✔ Up to date"));
+                    }
+                }
+                if let Some(Err(e)) = &self.latest {
+                    ui.label(RichText::new(format!("Update check failed: {e}")).weak().small());
+                }
+                if ui.small_button("Check again").clicked() {
+                    self.check_update();
+                }
+            }
+
+            ui.add_space(12.0);
+            ui.heading("Components");
+            let engine = engine::installed_version(self.cfg.engine_variant)
+                .map(|v| format!("installed · {}", v.trim()))
+                .unwrap_or_else(|| "not installed".into());
+            let voice_state = if voice::is_installed() { "installed" } else { "not installed" };
+            let rows: Vec<(&str, &str, String)> = vec![
+                ("llama.cpp", "Translation engine (own, optional)", engine),
+                ("Canary 1B v2 (int8)", "Speech-to-text model", voice_state.into()),
+                ("ONNX Runtime", "Runs the speech model on CPU", "1.24.2".into()),
+                ("transcribe-rs", "Speech-to-text library (same as Handy)", "0.3".into()),
+                ("egui / eframe", "User interface", "0.38".into()),
+                ("whatlang", "Offline language guess", "0.18".into()),
+                ("cpal", "Microphone capture", "0.18".into()),
+                ("global-hotkey · tray-icon", "System-wide shortcut and tray icon", "0.11 · 0.28".into()),
+                ("Hugging Face", "Model downloads", "online".into()),
+                ("GitHub Releases", "llama.cpp builds and Txyne updates", "online".into()),
+            ];
+            egui::Grid::new("tools").num_columns(3).striped(true).spacing([18.0, 6.0]).show(ui, |ui| {
+                ui.strong("Component");
+                ui.strong("Purpose");
+                ui.strong("Version / status");
+                ui.end_row();
+                for (n, p, v) in rows {
+                    ui.label(n);
+                    ui.label(RichText::new(p).weak());
+                    ui.label(v);
+                    ui.end_row();
+                }
+            });
+            ui.add_space(8.0);
+            if !b.website.is_empty() {
+                ui.hyperlink_to(&b.website, &b.website);
+            }
+            ui.label(RichText::new("MIT license · all processing happens on your computer").weak().small());
+        });
     }
 
     // ------------------------------------------------------------ status bar
@@ -1334,11 +1490,21 @@ impl eframe::App for TxyneApp {
         egui::Panel::top("tabs").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Txyne").strong().size(18.0).color(accent()));
+                if self.logo.is_none() {
+                    let b = crate::brand::brand();
+                    let img = egui::ColorImage::from_rgba_unmultiplied([128, 128], &crate::brand::logo_scaled(128));
+                    self.logo = Some(ui.ctx().load_texture("logo", img, egui::TextureOptions::LINEAR));
+                    let _ = b;
+                }
+                if let Some(t) = &self.logo {
+                    ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(26.0, 26.0)));
+                }
+                ui.label(RichText::new(&crate::brand::brand().name).strong().size(18.0).color(accent()));
                 ui.add_space(12.0);
                 ui.selectable_value(&mut self.tab, Tab::Translate, "Translate");
                 ui.selectable_value(&mut self.tab, Tab::Models, "Models");
                 ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
+                ui.selectable_value(&mut self.tab, Tab::About, "About");
             });
             ui.add_space(2.0);
         });
@@ -1351,6 +1517,7 @@ impl eframe::App for TxyneApp {
             Tab::Translate => self.ui_translate(ui),
             Tab::Models => self.ui_models(ui),
             Tab::Settings => self.ui_settings(ui),
+            Tab::About => self.ui_about(ui),
         });
     }
 
@@ -1363,7 +1530,8 @@ impl eframe::App for TxyneApp {
 // ------------------------------------------------------------ helpers
 
 fn accent() -> Color32 {
-    Color32::from_rgb(124, 92, 255)
+    let c = crate::brand::brand().accent;
+    Color32::from_rgb(c[0], c[1], c[2])
 }
 
 fn lang_combo(ui: &mut egui::Ui, id: &str, value: &mut String, auto_label: &str) {
@@ -1433,35 +1601,7 @@ fn setup_style(ctx: &egui::Context) {
 }
 
 fn icon_rgba(size: u32) -> Vec<u8> {
-    // Rounded purple square with a white "T".
-    let mut v = vec![0u8; (size * size * 4) as usize];
-    let s = size as f32;
-    let r = s * 0.22;
-    for y in 0..size {
-        for x in 0..size {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let dx = (r - fx).max(fx - (s - r)).max(0.0);
-            let dy = (r - fy).max(fy - (s - r)).max(0.0);
-            let inside = (dx * dx + dy * dy).sqrt() <= r;
-            if !inside {
-                continue;
-            }
-            let t = fy / s;
-            let (mut cr, mut cg, mut cb) = (
-                (140.0 - 40.0 * t) as u8,
-                (100.0 - 30.0 * t) as u8,
-                255u8,
-            );
-            let bar = fy > s * 0.22 && fy < s * 0.36 && fx > s * 0.2 && fx < s * 0.8;
-            let stem = fx > s * 0.42 && fx < s * 0.58 && fy >= s * 0.22 && fy < s * 0.8;
-            if bar || stem {
-                (cr, cg, cb) = (255, 255, 255);
-            }
-            let i = ((y * size + x) * 4) as usize;
-            v[i..i + 4].copy_from_slice(&[cr, cg, cb, 255]);
-        }
-    }
-    v
+    crate::brand::logo_scaled(size)
 }
 
 pub fn window_icon() -> egui::IconData {
@@ -1476,7 +1616,7 @@ fn build_tray(tx: Sender<AppEvent>, ctx: egui::Context) -> Option<tray_icon::Tra
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     let menu = Menu::new();
-    let show = MenuItem::new("Show Txyne", true, None);
+    let show = MenuItem::new(&format!("Show {}", crate::brand::brand().name), true, None);
     let quit = MenuItem::new("Quit", true, None);
     let _ = menu.append(&show);
     let _ = menu.append(&PredefinedMenuItem::separator());
@@ -1510,7 +1650,7 @@ fn build_tray(tx: Sender<AppEvent>, ctx: egui::Context) -> Option<tray_icon::Tra
     let icon = tray_icon::Icon::from_rgba(icon_rgba(32), 32, 32).ok()?;
     TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("Txyne – local translator")
+        .with_tooltip(&format!("{} – local translator", crate::brand::brand().name))
         .with_icon(icon)
         .build()
         .ok()

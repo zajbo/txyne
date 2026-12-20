@@ -1,0 +1,7 @@
+# Branding used at compile time. Select a folder with:  TXYNE_BRAND=<folder> cargo build --release
+name     = "Txyne"                       # shown in the top bar, window title, tray
+tagline  = "Local universal translator"  # shown in About
+accent   = "#7C5CFF"                     # buttons, selection, highlights
+vendor   = ""                            # optional "Prepared for ..." line in About
+website  = "https://github.com/zajbo/txyne"
+# logo.png (square, transparent background, 256x256 or larger) lives next to this file

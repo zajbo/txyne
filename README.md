@@ -1,51 +1,93 @@
-# Txyne – POC
+<div align="center">
 
-Lehký univerzální překladač pro Windows, který běží na lokálním LLM. Je to jeden soubor `txyne.exe` (cca 8 MB) v Rustu s GUI v egui, bez runtime, bez WebView a bez instalátoru.
+<img src="branding/default/logo.png" width="96" alt="Txyne logo">
 
-## Spuštění
-1. Spusť `txyne.exe`. Windows SmartScreen může varovat (exe není podepsané): *Další informace → Přesto spustit*.
-2. **Settings → Own engine → Install engine**: stáhne oficiální llama.cpp (CPU nebo Vulkan) z GitHubu.
-3. **Models → Test this computer**: změří CPU, RAM a propustnost paměti a navrhne model. Klikni na **Download**.
-4. **Translate**: piš nebo vkládej text, **Ctrl+Enter** přeloží.
-5. Globální zkratka **Ctrl+Alt+T** (dá se změnit): vezme označený text v libovolné aplikaci, otevře Txyne a rovnou přeloží. Dalším stiskem nebo Esc okno schováš do tray.
+# Txyne
 
-Alternativa ke kroku 2: **Settings → API endpoint**, např. Ollama `http://localhost:11434/v1` nebo LM Studio `http://localhost:1234/v1`.
+**A tiny translator that runs on your own computer.**
+Select text anywhere, press **Ctrl+Alt+T**, read the translation. Nothing is sent to the cloud.
 
-## Funkce
-| | |
+[**⬇ Download for Windows**](https://github.com/zajbo/txyne/releases/latest) · [Čeština](README.cs.md) · [Branding for your company](docs/BRANDING.md) · [Build it yourself](docs/BUILD.md)
+
+<img src="docs/img/translate.png" width="760" alt="Txyne translating Czech to English">
+
+</div>
+
+---
+
+## What is it?
+
+Txyne is one small file (`txyne.exe`, about 8 MB). No installer, no Python, no Java, no Node.
+It translates text with an AI model that lives **on your PC**, so your texts stay private and it works offline.
+
+* ✍️ **Type, paste or speak** – click the microphone, talk, click again and your words appear as text (Czech, Slovak, English, German and more).
+* 🔎 **It knows the language** – tick *Auto-detect* and Txyne works out what you wrote. Czech text goes to English, everything else goes to Czech (you choose the pair).
+* ⌨️ **One shortcut** – select text in any program, press `Ctrl+Alt+T`, the translation pops up.
+* 🔔 **A notification** tells you when a long translation is ready.
+* 🧠 **It helps you pick a model** – it measures your computer and suggests the best free translation models.
+* 📊 **Status bar** – which model is used, speed (tokens per second), free memory, time of the last translation.
+* ⬆ **Updates and rollback** with a single button in *About*.
+
+## Install (3 minutes, no technical skills needed)
+
+1. Open the [**Releases page**](https://github.com/zajbo/txyne/releases/latest) and download **`txyne.exe`**.
+2. Put it in any folder (for example `Documents\Txyne`) and double-click it.
+   Windows may show a blue warning *"Windows protected your PC"* because the file is not digitally signed yet. Click **More info → Run anyway**.
+3. In the app open the **Settings** tab → **Install engine**. Wait until it says *installed* (about 30 MB).
+4. Open the **Models** tab → **Test this computer**. After a moment Txyne shows up to three models that suit your computer. Click **Download** next to one of them and wait (small models take minutes, big ones longer).
+5. Go back to **Translate**, type something and press **Ctrl+Enter**. Done! 🎉
+
+> Already have **Ollama** or **LM Studio**? In *Settings* choose *API endpoint* and paste its address. You can skip steps 3 and 4.
+
+## Everyday use
+
+| I want to… | Do this |
 |---|---|
-| Detekce jazyka | Zaškrtávátko **Auto-detect**: před překladem se model krátkým dotazem zeptá na jazyk (ISO kód). Odškrtnutí zobrazí seznam jazyků. Lokální odhad (whatlang + pravidla CZ/SK) slouží jako náhled a záloha. |
-| Chytrý pár | Text v CZ/SK se překládá do EN, cokoliv jiného do CZ. Obojí jde nastavit, cílový jazyk se dá vybrat i ručně. |
-| Vlastní engine | `llama-server` se stahuje na vyžádání a běží skrytě na 127.0.0.1. Model zůstává v RAM po nastavenou dobu (0 = do ukončení aplikace) a při ukončení Txyne se uvolní (Job Object ukončí engine i při pádu aplikace). |
-| Modely | Katalog GGUF z Hugging Face (Qwen3, Gemma 3), odhad tk/s podle tvého HW, vlastní HF repo, seznam stažených modelů, mazání. |
-| Generování | Teplota a systémový prompt s proměnnými `{source}` `{target}`. |
-| Stavový řádek | Engine nebo endpoint a model, tk/s posledního překladu, RAM aplikace a enginu. |
-| Hlas | Podrž 🎤, mluv, pusť a text se vloží do pole. NVIDIA **Canary 1B v2** (int8, ONNX) přes `transcribe-rs`, stejný stack jako Handy, běží na CPU. Model (~1 GB) a `onnxruntime.dll` se stáhnou při prvním zapnutí. Jazyk řeči se vybírá vedle mikrofonu. |
-| Notifikace | Systémová bublina Windows po dokončení překladu (volitelně jen když je Txyne na pozadí). |
+| Translate text I typed | Type it on the left, press **Ctrl+Enter** |
+| Translate text from another program | Select it there, press **Ctrl+Alt+T** |
+| Speak instead of typing | Click **🎤 Click to talk**, speak, click again |
+| Pick the target language | Use the list next to the arrows (*Smart* = automatic) |
+| Hide the window | Press **Esc**. Quit from the tray icon (or just close the window) |
 
-Data: `%LOCALAPPDATA%\Txyne\` (engine, models, voice), konfigurace: `%APPDATA%\Txyne\config.toml`.
+<table>
+<tr>
+<td><img src="docs/img/models.png" alt="Model suggestions"></td>
+<td><img src="docs/img/about.png" alt="About and updates"></td>
+</tr>
+<tr>
+<td align="center"><sub>Txyne measures your PC and suggests models</sub></td>
+<td align="center"><sub>One button for updates and rollback</sub></td>
+</tr>
+</table>
 
-## Sestavení
-Na Windows: [rustup](https://rustup.rs) a potom
-```
-cargo build --release
-```
-Výsledek je `target\release\txyne.exe`. Křížové sestavení z Linuxu: `rustup target add x86_64-pc-windows-gnu`, mingw-w64 a `cargo build --release --target x86_64-pc-windows-gnu` (viz `.cargo/config.toml`).
+## Updating and going back
 
-## Struktura
-```
-src/main.rs      start, single-instance
-src/app.rs       UI (Translate / Models / Settings, status bar, tray, hotkey)
-src/llm.rs       OpenAI-kompatibilní klient (streaming, detekce jazyka, tk/s)
-src/engine.rs    instalace a životní cyklus llama-server
-src/models.rs    katalog, Hugging Face, stažené modely
-src/hw.rs        test HW a odhad rychlosti
-src/voice.rs     mikrofon (cpal) + Canary 1B v2
-src/lang.rs      jazyky, rychlá detekce, chytrý pár
-src/platform.rs  Windows: okno, výběr textu, toast, Job Object
-```
+Open **About**. When a new version exists, the button says **⬆ New version 1.2.3** – click it and Txyne restarts in the new version.
+If you do not like it, the same button now says **↩ Rollback to 1.2.2**. One click and you are back.
 
-## Fáze 2 (plán)
-Překlad dokumentů (PDF, DOCX…), UI v DE a CZ, podepsání exe.
+## Your data
 
-Licence: MIT
+Everything is stored in two folders: `%LOCALAPPDATA%\Txyne` (engine, models) and `%APPDATA%\Txyne` (settings). Delete them to remove all traces. Texts are never uploaded. The only internet traffic is downloading models/engine and checking for updates.
+
+## For your company: your logo and colours
+
+Txyne can carry **your** name, logo and colour. Details (also for non-technical people): [docs/BRANDING.md](docs/BRANDING.md).
+
+## Build it yourself
+
+* Click-by-click guide using GitHub (no software to install): [docs/BUILD.md](docs/BUILD.md)
+* Developers: `cargo build --release` (Rust 1.85+). Cross-compile from Linux: `cargo build --release --target x86_64-pc-windows-gnu`.
+
+## Under the hood
+
+Rust · [egui](https://github.com/emilk/egui) · [llama.cpp](https://github.com/ggml-org/llama.cpp) · [transcribe-rs](https://github.com/cjpais/transcribe-rs) with NVIDIA Canary 1B v2 (same stack as [Handy](https://github.com/cjpais/Handy)) · ONNX Runtime · whatlang. The full list with versions is in the app (*About*).
+
+## Roadmap
+
+* Translate PDF and DOCX files
+* Czech and German user interface
+* Signed `exe` (no Windows warning)
+
+## License
+
+[MIT](LICENSE) – free for personal and commercial use.

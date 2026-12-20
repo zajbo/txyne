@@ -1,0 +1,47 @@
+name: Build Windows exe
+
+# Run it by hand:  Actions tab -> "Build Windows exe" -> Run workflow (pick a brand folder)
+# Publish a release:  push a tag like v0.3.0  (the exe is attached to the release automatically)
+on:
+  workflow_dispatch:
+    inputs:
+      brand:
+        description: "Branding folder inside /branding (default = Txyne)"
+        default: "default"
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      TXYNE_BRAND: ${{ github.event.inputs.brand || 'default' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/txyne.exe dist/txyne.exe
+          Compress-Archive -Path dist/txyne.exe, README.md, LICENSE -DestinationPath dist/txyne-win64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: txyne-win64-${{ env.TXYNE_BRAND }}
+          path: |
+            dist/txyne.exe
+            dist/txyne-win64.zip
+      - name: Attach to GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/txyne.exe
+            dist/txyne-win64.zip
+          generate_release_notes: true

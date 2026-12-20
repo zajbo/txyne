@@ -78,6 +78,8 @@ pub struct Config {
     pub voice_preload: bool,
     /// Language spoken into the microphone (Canary needs a hint).
     pub voice_lang: String,
+    /// Input device name; empty = system default.
+    pub mic_device: String,
     pub notify_only_background: bool,
     /// Let the LLM identify the source language before translating.
     pub auto_detect: bool,
@@ -115,6 +117,7 @@ impl Default for Config {
             voice_enabled: true,
             voice_preload: false,
             voice_lang: "cs".into(),
+            mic_device: String::new(),
             notify_only_background: false,
             auto_detect: true,
             theme: "dark".into(),
