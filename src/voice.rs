@@ -17,9 +17,12 @@ use transcribe_rs::{SpeechModel, TranscribeOptions};
 
 const ORT_VERSION: &str = "1.24.2"; // matches ort 2.0.0-rc.12
 
-/// Default speech model. The upstream repo was re-exported on 2026-12-16 (new decoder interface),
-/// so we pin the older revision that transcribe-rs 0.3.x understands.
-pub const DEFAULT_VOICE_MODEL: &str = "istupakov/canary-1b-v2-onnx@onnx-asr-v0.13";
+/// Default speech model (Parakeet v3, 25 European languages incl. Czech; fast and tested against Handy
+/// output). The istupakov repos were re-exported on 2026-12-16 (new decoder interface), so we pin the
+/// older revision that transcribe-rs 0.3.x understands.
+pub const DEFAULT_VOICE_MODEL: &str = "istupakov/parakeet-tdt-0.6b-v3-onnx@onnx-asr-v0.13";
+/// Canary 1B v2: optional, larger and slower. Keeps the folder name of the first Txyne releases.
+pub const CANARY_VOICE_MODEL: &str = "istupakov/canary-1b-v2-onnx@onnx-asr-v0.13";
 /// The NeMo 128-mel preprocessor, used when a repo does not ship its own. Pinned to the same
 /// onnx-asr v0.13 export as the default Canary model: the copy on `main` was re-exported on
 /// 2026-12-16 and feeds the older encoders wrong features, so they recognise nothing.
@@ -77,7 +80,7 @@ fn ort_dll() -> PathBuf {
 }
 
 fn model_dir(spec: &str) -> PathBuf {
-    if spec.trim() == DEFAULT_VOICE_MODEL {
+    if spec.trim() == CANARY_VOICE_MODEL {
         // Folder name used before custom voice models existed – keeps old installs valid.
         return voice_dir().join("canary-1b-v2-int8");
     }
@@ -120,7 +123,7 @@ pub fn is_installed(spec: &str) -> bool {
         let _ = std::fs::remove_file(dir.join(COMPLETE_MARKER));
         return false;
     }
-    let complete = dir.join(COMPLETE_MARKER).exists() || (spec.trim() == DEFAULT_VOICE_MODEL && detect_arch(&dir).is_some());
+    let complete = dir.join(COMPLETE_MARKER).exists() || (spec.trim() == CANARY_VOICE_MODEL && detect_arch(&dir).is_some());
     ort_dll().exists() && complete
 }
 

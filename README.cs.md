@@ -64,7 +64,7 @@ Ostatní knihovny jsou součástí programu a aktualizují se spolu s ním.
 
 ## Hlasové modely (řeč na text)
 
-Txyne převádí řeč na text modelem, který si vyberete v **Settings → Voice input → Voice model**. Výchozí model umí češtinu a dalších 24 evropských jazyků, nemusíte nic měnit.
+Txyne převádí řeč na text modelem, který si vyberete v **Settings → Voice input → Voice model**. Výchozí model (Parakeet v3) umí češtinu a dalších 24 evropských jazyků, nemusíte nic měnit.
 
 **Důležité:** název modelu pište **včetně koncovky `@onnx-asr-v0.13`**. Bez ní Txyne stáhne novější verzi modelu, kterou zatím neumí přečíst, a nic se nerozpozná.
 
@@ -72,8 +72,8 @@ Modely, které fungují (zkopírujte celý řádek):
 
 | Model | Jazyky |
 |---|---|
-| `istupakov/canary-1b-v2-onnx@onnx-asr-v0.13` (výchozí) | čeština, slovenština, angličtina, němčina, polština a dalších 20 evropských |
-| `istupakov/parakeet-tdt-0.6b-v3-onnx@onnx-asr-v0.13` | stejných 25 evropských jazyků, rychlejší |
+| `istupakov/parakeet-tdt-0.6b-v3-onnx@onnx-asr-v0.13` (výchozí) | čeština, slovenština, angličtina, němčina, polština a dalších 20 evropských, rychlý |
+| `istupakov/canary-1b-v2-onnx@onnx-asr-v0.13` | stejných 25 evropských jazyků, větší a pomalejší (zatím se ladí) |
 | `istupakov/parakeet-tdt-0.6b-v2-onnx@onnx-asr-v0.13` | jen angličtina, velmi rychlý |
 | `istupakov/canary-1b-flash-onnx@onnx-asr-v0.13` | angličtina, němčina, španělština, francouzština |
 | `istupakov/canary-180m-flash-onnx@onnx-asr-v0.13` | angličtina, němčina, španělština, francouzština, malý |

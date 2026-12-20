@@ -79,7 +79,8 @@ impl Canary {
         let mask = enc.remove("encoder_mask").ok_or_else(|| anyhow::anyhow!("encoder: no encoder_mask"))?;
 
         let (layers, hidden) = mems_shape(&self.decoder)?;
-        let mut mems: DynValue = Tensor::from_array((vec![layers as i64, 1, 0, hidden as i64], Vec::<f32>::new().into_boxed_slice()))?.into_dyn();
+        // Empty key/value cache; ort refuses a zero-sized tensor built from a raw buffer, an ndarray is fine.
+        let mut mems: DynValue = Tensor::from_array(ndarray::Array4::<f32>::zeros((layers, 1, 0, hidden)))?.into_dyn();
 
         let mut greedy = GreedyDecoder::new(self.eos);
         let mut tokens = prompt.clone();

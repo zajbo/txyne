@@ -75,7 +75,7 @@ The other libraries are built into the program and update together with it.
 
 ## Voice models (speech to text)
 
-Txyne turns speech into text with a model you can choose in **Settings → Voice input → Voice model**. The default works for Czech and 24 other European languages, you do not have to change anything.
+Txyne turns speech into text with a model you can choose in **Settings → Voice input → Voice model**. The default (Parakeet v3) works for Czech and 24 other European languages, you do not have to change anything.
 
 **Important:** type the model name **including the ending `@onnx-asr-v0.13`**. Without it Txyne downloads a newer version of the model that it cannot read yet, and nothing gets recognised.
 
@@ -83,8 +83,8 @@ Models that work (copy the whole line):
 
 | Model | Languages |
 |---|---|
-| `istupakov/canary-1b-v2-onnx@onnx-asr-v0.13` (default) | Czech, Slovak, English, German, Polish + 20 more European |
-| `istupakov/parakeet-tdt-0.6b-v3-onnx@onnx-asr-v0.13` | the same 25 European languages, faster |
+| `istupakov/parakeet-tdt-0.6b-v3-onnx@onnx-asr-v0.13` (default) | Czech, Slovak, English, German, Polish + 20 more European, fast |
+| `istupakov/canary-1b-v2-onnx@onnx-asr-v0.13` | the same 25 European languages, bigger and slower (still being tested) |
 | `istupakov/parakeet-tdt-0.6b-v2-onnx@onnx-asr-v0.13` | English only, very fast |
 | `istupakov/canary-1b-flash-onnx@onnx-asr-v0.13` | English, German, Spanish, French |
 | `istupakov/canary-180m-flash-onnx@onnx-asr-v0.13` | English, German, Spanish, French, small |
@@ -132,7 +132,7 @@ Your logo appears at the start of the tab bar and in *About*; the window, taskba
 
 ## Under the hood
 
-Rust · [egui](https://github.com/emilk/egui) · [llama.cpp](https://github.com/ggml-org/llama.cpp) · [transcribe-rs](https://github.com/cjpais/transcribe-rs) with NVIDIA Canary 1B v2 by default, or any Canary/Parakeet ONNX model you set in *Settings → Voice input* (same stack as [Handy](https://github.com/cjpais/Handy)) · ONNX Runtime · whatlang. The full list with versions is in the app (*About*).
+Rust · [egui](https://github.com/emilk/egui) · [llama.cpp](https://github.com/ggml-org/llama.cpp) · [transcribe-rs](https://github.com/cjpais/transcribe-rs) with NVIDIA Parakeet TDT v3 by default (Canary 1B v2 is optional), or any Canary/Parakeet ONNX model you set in *Settings → Voice input* (same stack as [Handy](https://github.com/cjpais/Handy)) · ONNX Runtime · whatlang. The full list with versions is in the app (*About*).
 
 ## Roadmap
 

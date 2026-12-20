@@ -18,6 +18,7 @@ eframe = { version = "0.38.1", default-features = false, features = ["glow", "de
 egui = { version = "0.38.1", features = ["monochrome_emoji_fonts"] }
 global-hotkey = "0.11.0"
 log = "0.4.35"
+ndarray = "0.17"
 ort = { version = "=2.0.0-rc.12", features = ["load-dynamic"] }
 png = "0.17"
 raw-window-handle = "0.6"
