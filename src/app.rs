@@ -89,6 +89,11 @@ pub struct TxyneApp {
     local: Vec<models::LocalModel>,
     custom_repo: String,
     logo: Option<egui::TextureHandle>,
+    /// Start of the bracket-logo animation (brandings with `intro`).
+    anim_start: Instant,
+    /// Same animation in About; restarts whenever the About tab is opened or clicked.
+    about_anim: Instant,
+    prev_tab: Tab,
     latest_rx: Option<Receiver<Result<update::Release, String>>>,
     latest: Option<Result<update::Release, String>>,
     update_prog: Option<Arc<Progress>>,
@@ -208,6 +213,9 @@ impl TxyneApp {
             local: models::local_models(),
             custom_repo: String::new(),
             logo: None,
+            anim_start: Instant::now(),
+            about_anim: Instant::now(),
+            prev_tab: Tab::Translate,
             latest_rx: None,
             latest: None,
             update_prog: None,
@@ -1412,7 +1420,15 @@ impl TxyneApp {
         let b = crate::brand::brand();
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.horizontal(|ui| {
-                if let Some(t) = &self.logo {
+                if !b.intro.is_empty() {
+                    let t = self.about_anim.elapsed().as_secs_f32();
+                    if crate::logo_anim::show(ui, 56.0, &b.intro, accent(), t).clicked() {
+                        self.about_anim = Instant::now();
+                    }
+                    if t < crate::logo_anim::DURATION {
+                        ui.ctx().request_repaint();
+                    }
+                } else if let Some(t) = &self.logo {
                     ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(56.0, 56.0)));
                 }
                 ui.vertical(|ui| {
@@ -1753,7 +1769,16 @@ impl eframe::App for TxyneApp {
                     self.logo = Some(ui.ctx().load_texture("logo", img, egui::TextureOptions::LINEAR));
                     let _ = b;
                 }
-                if let Some(t) = &self.logo {
+                let intro = &crate::brand::brand().intro;
+                if !intro.is_empty() {
+                    let t = self.anim_start.elapsed().as_secs_f32();
+                    if crate::logo_anim::show(ui, 26.0, intro, accent(), t).clicked() {
+                        self.anim_start = Instant::now();
+                    }
+                    if t < crate::logo_anim::DURATION {
+                        ui.ctx().request_repaint();
+                    }
+                } else if let Some(t) = &self.logo {
                     ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(26.0, 26.0)));
                 }
                 ui.label(RichText::new(&crate::brand::brand().name).strong().size(18.0).color(accent()));
@@ -1774,8 +1799,14 @@ impl eframe::App for TxyneApp {
             Tab::Translate => self.ui_translate(ui),
             Tab::Models => self.ui_models(ui),
             Tab::Settings => self.ui_settings(ui),
-            Tab::About => self.ui_about(ui),
+            Tab::About => {
+                if self.prev_tab != Tab::About {
+                    self.about_anim = Instant::now();
+                }
+                self.ui_about(ui)
+            }
         });
+        self.prev_tab = self.tab;
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

@@ -22,6 +22,7 @@ branding/
    accent  = "#F53D05"                     # hlavní barva tlačítek (6 znaků za #)
    vendor  = "Prepared for Moje firma"     # nepovinný řádek v About
    website = "https://www.example.com"
+   intro   = "init"                        # nepovinné: animované logo ]slovo[ (závorky se srazí a odrazí); slovo je mezi nimi
    ```
 4. Klikněte na **Commit changes**.
 5. Otevřete složku `branding/moje-firma`, klikněte na **Add file → Upload files**, přetáhněte logo a pojmenujte ho přesně **`logo.png`**, potom **Commit changes**.
