@@ -71,6 +71,8 @@ pub struct Config {
     pub engine_variant: EngineVariant,
     pub local_model: String, // file name inside models dir
     pub ctx_size: u32,
+    /// Folder for .gguf models; empty = default (%LOCALAPPDATA%\Txyne\models).
+    pub models_dir: String,
     pub threads: u32, // 0 = auto
     /// Minutes the model stays in RAM after last use. 0 = keep while app runs.
     pub keep_alive_min: u32,
@@ -118,6 +120,7 @@ impl Default for Config {
             engine_variant: EngineVariant::Cpu,
             local_model: String::new(),
             ctx_size: 8192,
+            models_dir: String::new(),
             threads: 0,
             keep_alive_min: 15,
             unload_on_exit: true,
@@ -137,13 +140,16 @@ impl Default for Config {
 
 impl Config {
     pub fn load() -> Self {
-        std::fs::read_to_string(config_file())
+        let cfg: Self = std::fs::read_to_string(config_file())
             .ok()
-            .and_then(|s| toml::from_str(&s).ok())
-            .unwrap_or_default()
+            .and_then(|s| toml::from_str::<Self>(&s).ok())
+            .unwrap_or_default();
+        set_models_override(&cfg.models_dir);
+        cfg
     }
 
     pub fn save(&self) {
+        set_models_override(&self.models_dir);
         let path = config_file();
         if let Some(p) = path.parent() {
             let _ = std::fs::create_dir_all(p);
@@ -176,8 +182,24 @@ pub fn sub_dir(name: &str) -> PathBuf {
     d
 }
 
+static MODELS_OVERRIDE: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+
+/// Sets the user's models folder from the config (empty = default).
+pub fn set_models_override(path: &str) {
+    if let Ok(mut o) = MODELS_OVERRIDE.write() {
+        *o = path.trim().to_string();
+    }
+}
+
+/// Current models folder: the user's choice, or %LOCALAPPDATA%\Txyne\models.
 pub fn models_dir() -> PathBuf {
-    sub_dir("models")
+    let custom = MODELS_OVERRIDE.read().map(|o| o.clone()).unwrap_or_default();
+    if custom.is_empty() {
+        return sub_dir("models");
+    }
+    let d = PathBuf::from(custom);
+    let _ = std::fs::create_dir_all(&d);
+    d
 }
 pub fn engine_dir() -> PathBuf {
     sub_dir("engine")

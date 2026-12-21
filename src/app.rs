@@ -24,6 +24,11 @@ pub enum AppEvent {
     Quit,
 }
 
+/// Preset in the "Download any model" box: the 7B model, one click to download.
+const DEFAULT_MODEL: &str = "tencent/Hy-MT3-7B-GGUF:Q4_K_M";
+/// Recommended larger model, shown as a hint under the download box.
+const RECOMMENDED_LARGE: &str = "tencent/Hy-MT3-30B-A3B-GGUF:Q4_K_M";
+
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Translate,
@@ -88,6 +93,8 @@ pub struct TxyneApp {
     voice_dl: Option<Arc<Progress>>,
     local: Vec<models::LocalModel>,
     custom_repo: String,
+    /// (models folder + file, trained context length) — read from the GGUF header once per model.
+    ctx_cache: Option<(String, Option<u32>)>,
     logo: Option<egui::TextureHandle>,
     latest_rx: Option<Receiver<Result<update::Release, String>>>,
     latest: Option<Result<update::Release, String>>,
@@ -206,7 +213,8 @@ impl TxyneApp {
             engine_dl: None,
             voice_dl: None,
             local: models::local_models(),
-            custom_repo: String::new(),
+            custom_repo: DEFAULT_MODEL.into(),
+            ctx_cache: None,
             logo: None,
             latest_rx: None,
             latest: None,
@@ -921,8 +929,15 @@ impl TxyneApp {
                 if (ui.add_enabled(parsed.is_some(), egui::Button::new("⬇ Download")).clicked() || enter) && parsed.is_some() {
                     let (repo, pattern) = parsed.clone().unwrap();
                     self.start_model_download(repo, pattern);
-                    self.custom_repo.clear();
+                    self.custom_repo = DEFAULT_MODEL.into();
                 }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Doporučeno pro větší kvalitu: ").weak().small());
+                if ui.small_button(RECOMMENDED_LARGE).clicked() {
+                    self.custom_repo = RECOMMENDED_LARGE.into();
+                }
+                ui.label(RichText::new("(~19.5 GB, potřebuje víc RAM a je pomalejší)").weak().small());
             });
 
             // Active downloads
@@ -962,10 +977,27 @@ impl TxyneApp {
                 if ui.small_button("⟳").clicked() {
                     self.local = models::local_models();
                 }
-                if ui.small_button("📂 Open folder").clicked() {
-                    open_path(&crate::config::models_dir());
+            });
+            ui.horizontal(|ui| {
+                ui.label("Folder");
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.cfg.models_dir)
+                        .hint_text(crate::config::sub_dir("models").display().to_string())
+                        .desired_width(420.0),
+                );
+                field_menu(&r, &mut self.cfg.models_dir);
+                if r.lost_focus() {
+                    self.apply_models_dir();
+                }
+                if ui.button("Select Folder").clicked() {
+                    let start = crate::config::models_dir();
+                    if let Some(dir) = rfd::FileDialog::new().set_directory(start).pick_folder() {
+                        self.cfg.models_dir = dir.display().to_string();
+                        self.apply_models_dir();
+                    }
                 }
             });
+            ui.label(RichText::new("Share one folder of .gguf files between Txyne and other apps. Empty = the default folder.").weak().small());
             if self.local.is_empty() {
                 ui.label(RichText::new("No models yet.").weak());
             }
@@ -1029,6 +1061,31 @@ impl TxyneApp {
             let _ = tx.send(hw::probe());
             ctx.request_repaint();
         });
+    }
+
+    /// Trained context length of the selected local model (cached until the file or folder changes).
+    fn model_ctx_max(&mut self) -> Option<u32> {
+        if self.cfg.local_model.is_empty() {
+            return None;
+        }
+        let key = format!("{}|{}", crate::config::models_dir().display(), self.cfg.local_model);
+        if let Some((k, v)) = &self.ctx_cache {
+            if *k == key {
+                return *v;
+            }
+        }
+        let v = models::gguf_context_length(&crate::config::models_dir().join(&self.cfg.local_model));
+        self.ctx_cache = Some((key, v));
+        v
+    }
+
+    /// Saves the models folder from the field (or picker), then rescans the list.
+    fn apply_models_dir(&mut self) {
+        self.cfg.models_dir = self.cfg.models_dir.trim().to_string();
+        crate::config::set_models_override(&self.cfg.models_dir);
+        self.save();
+        self.local = models::local_models();
+        self.ctx_cache = None;
     }
 
     fn start_model_download(&mut self, repo: String, pattern: String) {
@@ -1159,7 +1216,18 @@ impl TxyneApp {
                         ui.end_row();
 
                         ui.label("Context size");
-                        changed |= ui.add(egui::Slider::new(&mut self.cfg.ctx_size, 2048..=32768).step_by(1024.0)).changed();
+                        ui.horizontal(|ui| {
+                            let max = self.model_ctx_max().unwrap_or(32768).max(2048);
+                            changed |= ui
+                                .add(egui::Slider::new(&mut self.cfg.ctx_size, 2048..=max).show_value(false).clamping(egui::SliderClamping::Never))
+                                .changed();
+                            changed |= ui.add(egui::DragValue::new(&mut self.cfg.ctx_size).speed(256.0).suffix(" tokenů")).changed();
+                            let note = match self.model_ctx_max() {
+                                Some(m) => format!("model podporuje {m}"),
+                                None => "model neznámý, max 32768".into(),
+                            };
+                            ui.label(RichText::new(note).weak().small());
+                        });
                         ui.end_row();
                         ui.label("CPU threads");
                         changed |= ui.add(egui::Slider::new(&mut self.cfg.threads, 0..=64).text("0 = auto")).changed();
