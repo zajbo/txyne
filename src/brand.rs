@@ -11,8 +11,6 @@ struct Raw {
     accent: String,
     vendor: String,
     website: String,
-    /// Word shown inside the animated `]word[` logo (empty = no animation).
-    intro: String,
 }
 
 impl Default for Raw {
@@ -23,7 +21,6 @@ impl Default for Raw {
             accent: "#7C5CFF".into(),
             vendor: String::new(),
             website: String::new(),
-            intro: String::new(),
         }
     }
 }
@@ -33,7 +30,6 @@ pub struct Brand {
     pub tagline: String,
     pub vendor: String,
     pub website: String,
-    pub intro: String,
     pub accent: [u8; 3],
     pub logo_rgba: Vec<u8>,
     pub logo_size: u32,
@@ -53,7 +49,7 @@ pub fn brand() -> &'static Brand {
             .map(|v| [(v >> 16) as u8, (v >> 8) as u8, v as u8])
             .unwrap_or([124, 92, 255]);
         let (logo_rgba, logo_size) = decode_png(LOGO).unwrap_or_else(|| (vec![0; 4], 1));
-        Brand { name: raw.name, tagline: raw.tagline, vendor: raw.vendor, website: raw.website, intro: raw.intro, accent, logo_rgba, logo_size }
+        Brand { name: raw.name, tagline: raw.tagline, vendor: raw.vendor, website: raw.website, accent, logo_rgba, logo_size }
     })
 }
 

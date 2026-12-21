@@ -22,7 +22,6 @@ branding/
    accent  = "#F53D05"                     # main colour of buttons (6 characters after #)
    vendor  = "Prepared for My Company"     # optional line in About
    website = "https://www.example.com"
-   intro   = "init"                        # optional: animated ]word[ logo (brackets fly in, collide, bounce apart); the word goes between them
    ```
 4. Click **Commit changes**.
 5. Open the folder `branding/my-company`, click **Add file → Upload files**, drag in your logo and name it exactly **`logo.png`**, then **Commit changes**.

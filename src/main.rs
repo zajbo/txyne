@@ -4,7 +4,6 @@
 mod app;
 mod brand;
 mod canary;
-mod logo_anim;
 mod config;
 mod download;
 mod engine;
