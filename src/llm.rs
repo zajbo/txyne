@@ -1,16 +1,19 @@
 //! Streaming client for any OpenAI-compatible /v1/chat/completions endpoint.
 
 use std::io::BufRead;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub enum LlmEvent {
     /// Source language as identified by the model (ISO 639-1).
     Detected(String),
     Token(String),
-    Done { tokens_per_sec: f64, tokens: u64 },
+    Done {
+        tokens_per_sec: f64,
+        tokens: u64,
+    },
     Error(String),
 }
 
@@ -32,7 +35,11 @@ fn agent() -> ureq::Agent {
 }
 
 pub fn join(base: &str, path: &str) -> String {
-    format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/'))
+    format!(
+        "{}/{}",
+        base.trim_end_matches('/'),
+        path.trim_start_matches('/')
+    )
 }
 
 /// Runs in a worker thread; sends events until Done/Error.
@@ -72,7 +79,10 @@ fn run(
     if resp.status().as_u16() >= 400 {
         let code = resp.status().as_u16();
         let text = resp.body_mut().read_to_string().unwrap_or_default();
-        anyhow::bail!("HTTP {code}: {}", text.chars().take(400).collect::<String>());
+        anyhow::bail!(
+            "HTTP {code}: {}",
+            text.chars().take(400).collect::<String>()
+        );
     }
     let reader = std::io::BufReader::new(resp.body_mut().with_config().limit(u64::MAX).reader());
 
@@ -87,12 +97,16 @@ fn run(
             break;
         }
         let line = line?;
-        let Some(data) = line.strip_prefix("data:") else { continue };
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
         let data = data.trim();
         if data == "[DONE]" {
             break;
         }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else { continue };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
         if let Some(t) = v.get("timings") {
             server_tps = t.get("predicted_per_second").and_then(|x| x.as_f64());
             server_tokens = t.get("predicted_n").and_then(|x| x.as_u64());
@@ -141,9 +155,16 @@ fn run(
     }
     let tps = server_tps.unwrap_or_else(|| {
         let secs = first.map(|f| f.elapsed().as_secs_f64()).unwrap_or(0.0);
-        if secs > 0.0 && count > 1 { (count - 1) as f64 / secs } else { 0.0 }
+        if secs > 0.0 && count > 1 {
+            (count - 1) as f64 / secs
+        } else {
+            0.0
+        }
     });
-    let _ = tx.send(LlmEvent::Done { tokens_per_sec: tps, tokens: server_tokens.unwrap_or(count) });
+    let _ = tx.send(LlmEvent::Done {
+        tokens_per_sec: tps,
+        tokens: server_tokens.unwrap_or(count),
+    });
     Ok(())
 }
 
@@ -160,7 +181,11 @@ pub fn list_models(base_url: &str, api_key: &str) -> anyhow::Result<Vec<String>>
     let v: serde_json::Value = resp.body_mut().read_json()?;
     Ok(v["data"]
         .as_array()
-        .map(|a| a.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| m["id"].as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default())
 }
 
@@ -207,7 +232,10 @@ pub fn detect_language(
         anyhow::bail!("HTTP {}", resp.status().as_u16());
     }
     let v: serde_json::Value = resp.body_mut().read_json()?;
-    let answer = v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_lowercase();
+    let answer = v["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .to_lowercase();
     // Strip possible <think> blocks, then find the first allowed code.
     let answer = match answer.rfind("</think>") {
         Some(i) => answer[i + 8..].to_string(),

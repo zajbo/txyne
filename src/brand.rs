@@ -17,7 +17,8 @@ impl Default for Raw {
     fn default() -> Self {
         Self {
             name: "Txyne".into(),
-            tagline: "InterGalactic Multi-Purpose-Entity Know-It-All. (Just like your tchyne)".into(),
+            tagline: "InterGalactic Multi-Purpose-Entity Know-It-All. (Just like your tchyne)"
+                .into(),
             accent: "#7C5CFF".into(),
             vendor: String::new(),
             website: String::new(),
@@ -49,7 +50,15 @@ pub fn brand() -> &'static Brand {
             .map(|v| [(v >> 16) as u8, (v >> 8) as u8, v as u8])
             .unwrap_or([124, 92, 255]);
         let (logo_rgba, logo_size) = decode_png(LOGO).unwrap_or_else(|| (vec![0; 4], 1));
-        Brand { name: raw.name, tagline: raw.tagline, vendor: raw.vendor, website: raw.website, accent, logo_rgba, logo_size }
+        Brand {
+            name: raw.name,
+            tagline: raw.tagline,
+            vendor: raw.vendor,
+            website: raw.website,
+            accent,
+            logo_rgba,
+            logo_size,
+        }
     })
 }
 
@@ -65,9 +74,15 @@ fn decode_png(bytes: &[u8]) -> Option<(Vec<u8>, u32)> {
     let mut rgba = Vec::with_capacity(w * h * 4);
     match info.color_type {
         png::ColorType::Rgba => rgba.extend_from_slice(src),
-        png::ColorType::Rgb => src.chunks(3).for_each(|p| rgba.extend_from_slice(&[p[0], p[1], p[2], 255])),
-        png::ColorType::GrayscaleAlpha => src.chunks(2).for_each(|p| rgba.extend_from_slice(&[p[0], p[0], p[0], p[1]])),
-        png::ColorType::Grayscale => src.iter().for_each(|&g| rgba.extend_from_slice(&[g, g, g, 255])),
+        png::ColorType::Rgb => src
+            .chunks(3)
+            .for_each(|p| rgba.extend_from_slice(&[p[0], p[1], p[2], 255])),
+        png::ColorType::GrayscaleAlpha => src
+            .chunks(2)
+            .for_each(|p| rgba.extend_from_slice(&[p[0], p[0], p[0], p[1]])),
+        png::ColorType::Grayscale => src
+            .iter()
+            .for_each(|&g| rgba.extend_from_slice(&[g, g, g, 255])),
         _ => return None,
     }
     // pad to square

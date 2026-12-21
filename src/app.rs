@@ -1,7 +1,7 @@
 //! Main window: two-pane translator, Models tab, Settings tab, status bar.
 
-use crate::config::{Backend, Config, EngineVariant, DEFAULT_PROMPT};
-use crate::download::{human_bytes, Progress};
+use crate::config::{Backend, Config, DEFAULT_PROMPT, EngineVariant};
+use crate::download::{Progress, human_bytes};
 use crate::engine::{self, Engine, EngineState};
 use crate::hw::{self, HwInfo};
 use crate::lang;
@@ -11,9 +11,9 @@ use crate::platform;
 use crate::update;
 use crate::voice::{self, Recorder, Transcriber};
 use egui::{Color32, RichText};
-use global_hotkey::{hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,11 @@ pub enum AppEvent {
     Show,
     Quit,
 }
+
+/// Preset in the "Download any model" box: the 7B model, one click to download.
+const DEFAULT_MODEL: &str = "tencent/Hy-MT3-7B-GGUF:Q4_K_M";
+/// Recommended larger model, shown as a hint under the download box.
+const RECOMMENDED_LARGE: &str = "tencent/Hy-MT3-30B-A3B-GGUF:Q4_K_M";
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
@@ -88,6 +93,8 @@ pub struct TxyneApp {
     voice_dl: Option<Arc<Progress>>,
     local: Vec<models::LocalModel>,
     custom_repo: String,
+    /// (models folder + file, trained context length) — read from the GGUF header once per model.
+    ctx_cache: Option<(String, Option<u32>)>,
     logo: Option<egui::TextureHandle>,
     latest_rx: Option<Receiver<Result<update::Release, String>>>,
     latest: Option<Result<update::Release, String>>,
@@ -141,7 +148,9 @@ impl TxyneApp {
             let ctx = ctx.clone();
             let shared = shared.clone();
             GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
-                if e.state != HotKeyState::Pressed || e.id != shared.hotkey_id.load(Ordering::SeqCst) {
+                if e.state != HotKeyState::Pressed
+                    || e.id != shared.hotkey_id.load(Ordering::SeqCst)
+                {
                     return;
                 }
                 if platform::is_foreground() {
@@ -152,7 +161,11 @@ impl TxyneApp {
                 let ctx = ctx.clone();
                 let grab = shared.capture_selection.load(Ordering::SeqCst);
                 std::thread::spawn(move || {
-                    let sel = if grab { platform::grab_selection() } else { None };
+                    let sel = if grab {
+                        platform::grab_selection()
+                    } else {
+                        None
+                    };
                     let _ = tx.send(AppEvent::Hotkey(sel));
                     platform::show_window();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -206,7 +219,8 @@ impl TxyneApp {
             engine_dl: None,
             voice_dl: None,
             local: models::local_models(),
-            custom_repo: String::new(),
+            custom_repo: DEFAULT_MODEL.into(),
+            ctx_cache: None,
             logo: None,
             latest_rx: None,
             latest: None,
@@ -229,7 +243,10 @@ impl TxyneApp {
         app.voice_model_edit = app.cfg.voice_model.clone();
         app.apply_hotkey();
         app.check_update();
-        if app.cfg.voice_enabled && app.cfg.voice_preload && voice::is_installed(&app.cfg.voice_model) {
+        if app.cfg.voice_enabled
+            && app.cfg.voice_preload
+            && voice::is_installed(&app.cfg.voice_model)
+        {
             let (t, spec) = (app.transcriber.clone(), app.cfg.voice_model.clone());
             std::thread::spawn(move || {
                 let _ = t.load(&spec);
@@ -264,7 +281,9 @@ impl TxyneApp {
 
     fn save(&self) {
         self.cfg.save();
-        self.shared.capture_selection.store(self.cfg.capture_selection, Ordering::SeqCst);
+        self.shared
+            .capture_selection
+            .store(self.cfg.capture_selection, Ordering::SeqCst);
     }
 
     // ------------------------------------------------------------ translation
@@ -276,7 +295,10 @@ impl TxyneApp {
         if let Some(m) = &self.model_detected {
             return m.clone();
         }
-        self.detected.as_ref().map(|d| d.code.to_string()).unwrap_or_default()
+        self.detected
+            .as_ref()
+            .map(|d| d.code.to_string())
+            .unwrap_or_default()
     }
 
     fn target_code(&self) -> String {
@@ -294,7 +316,11 @@ impl TxyneApp {
         }
         self.update_detection();
         // Quick local guess – used as fallback if the model cannot tell.
-        let hint = self.detected.as_ref().map(|d| d.code.to_string()).unwrap_or_default();
+        let hint = self
+            .detected
+            .as_ref()
+            .map(|d| d.code.to_string())
+            .unwrap_or_default();
         let fixed_src = (!self.cfg.auto_detect).then(|| self.cfg.source_lang.clone());
         let fixed_tgt = (self.tgt_choice != "auto").then(|| self.tgt_choice.clone());
 
@@ -317,7 +343,11 @@ impl TxyneApp {
         };
         std::thread::spawn(move || {
             let (base, key, model) = match cfg.backend {
-                Backend::Api => (cfg.api_url.clone(), cfg.api_key.clone(), cfg.api_model.clone()),
+                Backend::Api => (
+                    cfg.api_url.clone(),
+                    cfg.api_key.clone(),
+                    cfg.api_model.clone(),
+                ),
                 Backend::Local => {
                     ctx.request_repaint();
                     if let Err(e) = engine.ensure_running(&cfg) {
@@ -325,7 +355,11 @@ impl TxyneApp {
                         ctx.request_repaint();
                         return;
                     }
-                    (Engine::base_url(&cfg), String::new(), cfg.local_model.clone())
+                    (
+                        Engine::base_url(&cfg),
+                        String::new(),
+                        cfg.local_model.clone(),
+                    )
                 }
             };
             // 1) Source language: fixed by the user, or asked from the model.
@@ -346,9 +380,14 @@ impl TxyneApp {
                 return;
             }
             // 2) Target: fixed or smart pair.
-            let tgt = fixed_tgt
-                .unwrap_or_else(|| lang::smart_target(&src, &cfg.primary_lang, &cfg.secondary_lang));
-            let src_name = if src.is_empty() { "the source language".to_string() } else { lang::name(&src).to_string() };
+            let tgt = fixed_tgt.unwrap_or_else(|| {
+                lang::smart_target(&src, &cfg.primary_lang, &cfg.secondary_lang)
+            });
+            let src_name = if src.is_empty() {
+                "the source language".to_string()
+            } else {
+                lang::name(&src).to_string()
+            };
             let system = cfg
                 .system_prompt
                 .replace("{source}", &src_name)
@@ -385,7 +424,10 @@ impl TxyneApp {
                     }
                     self.phase = "Translating…".into();
                 }
-                LlmEvent::Done { tokens_per_sec, tokens } => {
+                LlmEvent::Done {
+                    tokens_per_sec,
+                    tokens,
+                } => {
                     self.last_tps = tokens_per_sec;
                     self.last_tokens = tokens;
                     self.last_total = self.trans_started.map(|t| t.elapsed());
@@ -418,7 +460,11 @@ impl TxyneApp {
         let (s, t) = &self.last_pair;
         let title = format!(
             "Txyne · {} → {}",
-            if s.is_empty() { "?".to_string() } else { s.to_uppercase() },
+            if s.is_empty() {
+                "?".to_string()
+            } else {
+                s.to_uppercase()
+            },
             t.to_uppercase()
         );
         let mut body: String = self.output.chars().take(180).collect();
@@ -483,7 +529,10 @@ impl TxyneApp {
                 ProcessRefreshKind::nothing().with_memory(),
             );
             self.ram_app = sys.process(me).map(|p| p.memory()).unwrap_or(0);
-            self.ram_engine = eng.and_then(|p| sys.process(p)).map(|p| p.memory()).unwrap_or(0);
+            self.ram_engine = eng
+                .and_then(|p| sys.process(p))
+                .map(|p| p.memory())
+                .unwrap_or(0);
             sys.refresh_memory();
             self.ram_free = sys.available_memory();
         }
@@ -507,7 +556,12 @@ impl TxyneApp {
                 self.latest_rx = None;
             }
         }
-        if self.update_prog.as_ref().map(|p| p.finished.load(Ordering::Relaxed)).unwrap_or(false) {
+        if self
+            .update_prog
+            .as_ref()
+            .map(|p| p.finished.load(Ordering::Relaxed))
+            .unwrap_or(false)
+        {
             // New exe is already running (or about to) – quit this instance.
             self.update_prog = None;
             self.quitting = true;
@@ -529,7 +583,11 @@ impl TxyneApp {
         if let Some(rx) = &self.stt_rx {
             if let Ok(r) = rx.try_recv() {
                 self.stt_rx = None;
-                self.stt_ms = self.stt_started.take().map(|t| t.elapsed().as_millis()).unwrap_or(0);
+                self.stt_ms = self
+                    .stt_started
+                    .take()
+                    .map(|t| t.elapsed().as_millis())
+                    .unwrap_or(0);
                 match r {
                     Ok(text) if !text.is_empty() => {
                         if !self.input.is_empty() && !self.input.ends_with(char::is_whitespace) {
@@ -540,7 +598,14 @@ impl TxyneApp {
                     }
                     Ok(_) => {
                         let facts = voice::last_stats()
-                            .map(|s| format!(" (mic {} Hz, {} ch, level {:.0} %)", s.device_rate, s.channels, s.raw_peak * 100.0))
+                            .map(|s| {
+                                format!(
+                                    " (mic {} Hz, {} ch, level {:.0} %)",
+                                    s.device_rate,
+                                    s.channels,
+                                    s.raw_peak * 100.0
+                                )
+                            })
                             .unwrap_or_default();
                         self.error = Some(format!(
                             "Voice: no speech recognised{facts}. Check the spoken language next to the 🎤 button, listen to the recording (Settings → Voice input), or try another voice model."
@@ -551,7 +616,8 @@ impl TxyneApp {
             }
         }
         let before = self.downloads.len();
-        self.downloads.retain(|(_, p)| !(p.finished.load(Ordering::Relaxed) && p.error().is_none()));
+        self.downloads
+            .retain(|(_, p)| !(p.finished.load(Ordering::Relaxed) && p.error().is_none()));
         if self.downloads.len() != before {
             self.local = models::local_models();
             if self.cfg.local_model.is_empty() {
@@ -587,12 +653,20 @@ impl TxyneApp {
             if self.cfg.auto_detect {
                 let (txt, hover) = match (&self.model_detected, &self.detected) {
                     (Some(m), _) => (format!("{} ✔", lang::name(m)), "identified by the model"),
-                    (None, Some(d)) => (format!("{}?", lang::name(d.code)), "quick local guess – the model decides when you translate"),
+                    (None, Some(d)) => (
+                        format!("{}?", lang::name(d.code)),
+                        "quick local guess – the model decides when you translate",
+                    ),
                     _ => ("–".to_string(), "type some text"),
                 };
                 ui.add_sized([150.0, 20.0], egui::Label::new(RichText::new(txt).strong()))
                     .on_hover_text(hover);
-            } else if code_combo(ui, "src", &mut self.cfg.source_lang, &self.cfg.favorite_langs.clone()) {
+            } else if code_combo(
+                ui,
+                "src",
+                &mut self.cfg.source_lang,
+                &self.cfg.favorite_langs.clone(),
+            ) {
                 self.save();
             }
             if ui.button("↔").on_hover_text("Swap languages").clicked() {
@@ -609,7 +683,13 @@ impl TxyneApp {
                 }
             }
             let tgt_auto = format!("Smart · {}", lang::name(&self.target_code()));
-            lang_combo(ui, "tgt", &mut self.tgt_choice, &tgt_auto, &self.cfg.favorite_langs.clone());
+            lang_combo(
+                ui,
+                "tgt",
+                &mut self.tgt_choice,
+                &tgt_auto,
+                &self.cfg.favorite_langs.clone(),
+            );
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.busy {
@@ -619,9 +699,9 @@ impl TxyneApp {
                     ui.spinner();
                     ui.label(RichText::new(&self.phase).weak());
                 } else {
-                    let b = egui::Button::new(RichText::new("Translate").strong())
-                        .fill(accent());
-                    if ui.add_enabled(!self.input.trim().is_empty(), b)
+                    let b = egui::Button::new(RichText::new("Translate").strong()).fill(accent());
+                    if ui
+                        .add_enabled(!self.input.trim().is_empty(), b)
                         .on_hover_text("Ctrl+Enter")
                         .clicked()
                     {
@@ -640,18 +720,21 @@ impl TxyneApp {
             ui.vertical(|ui| {
                 ui.set_width(pane_w);
                 egui::Frame::group(ui.style()).show(ui, |ui| {
-                    egui::ScrollArea::vertical().id_salt("in").max_height(pane_h - 16.0).show(ui, |ui| {
-                        let te = egui::TextEdit::multiline(&mut self.input)
-                            .hint_text("Type, paste, or click 🎤 and speak…")
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(((pane_h - 20.0) / 18.0) as usize)
-                            .frame(egui::Frame::NONE);
-                        let r = ui.add(te);
-                        if self.focus_input {
-                            r.request_focus();
-                            self.focus_input = false;
-                        }
-                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt("in")
+                        .max_height(pane_h - 16.0)
+                        .show(ui, |ui| {
+                            let te = egui::TextEdit::multiline(&mut self.input)
+                                .hint_text("Type, paste, or click 🎤 and speak…")
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(((pane_h - 20.0) / 18.0) as usize)
+                                .frame(egui::Frame::NONE);
+                            let r = ui.add(te);
+                            if self.focus_input {
+                                r.request_focus();
+                                self.focus_input = false;
+                            }
+                        });
                 });
                 ui.horizontal(|ui| {
                     self.ui_mic(ui);
@@ -660,30 +743,43 @@ impl TxyneApp {
                             self.input.clear();
                             self.output.clear();
                         }
-                        ui.label(RichText::new(format!("{} chars", self.input.chars().count())).weak().small());
+                        ui.label(
+                            RichText::new(format!("{} chars", self.input.chars().count()))
+                                .weak()
+                                .small(),
+                        );
                     });
                 });
             });
             // ---- right: output
             ui.vertical(|ui| {
                 ui.set_width(pane_w);
-                egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).show(ui, |ui| {
-                    egui::ScrollArea::vertical().id_salt("out").max_height(pane_h - 16.0).stick_to_bottom(self.busy).show(ui, |ui| {
-                        let mut shown = self.output.as_str();
-                        let te = egui::TextEdit::multiline(&mut shown)
-                            .hint_text("Translation")
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(((pane_h - 20.0) / 18.0) as usize)
-                            .frame(egui::Frame::NONE);
-                        ui.add(te);
+                egui::Frame::group(ui.style())
+                    .fill(ui.visuals().faint_bg_color)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("out")
+                            .max_height(pane_h - 16.0)
+                            .stick_to_bottom(self.busy)
+                            .show(ui, |ui| {
+                                let mut shown = self.output.as_str();
+                                let te = egui::TextEdit::multiline(&mut shown)
+                                    .hint_text("Translation")
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(((pane_h - 20.0) / 18.0) as usize)
+                                    .frame(egui::Frame::NONE);
+                                ui.add(te);
+                            });
                     });
-                });
                 ui.horizontal(|ui| {
                     if let Some(e) = &self.error {
                         err_label(ui, format!("⚠ {e}"));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(!self.output.is_empty(), egui::Button::new("📋 Copy")).clicked() {
+                        if ui
+                            .add_enabled(!self.output.is_empty(), egui::Button::new("📋 Copy"))
+                            .clicked()
+                        {
                             ui.ctx().copy_text(self.output.clone());
                         }
                     });
@@ -708,7 +804,14 @@ impl TxyneApp {
                     }
                 }
                 _ => {
-                    if ui.button("🎤 Enable voice input (~1 GB)").on_hover_text(format!("Downloads {} + ONNX Runtime", voice::display_name(&self.cfg.voice_model))).clicked() {
+                    if ui
+                        .button("🎤 Enable voice input (~1 GB)")
+                        .on_hover_text(format!(
+                            "Downloads {} + ONNX Runtime",
+                            voice::display_name(&self.cfg.voice_model)
+                        ))
+                        .clicked()
+                    {
                         self.start_voice_install();
                     }
                 }
@@ -721,7 +824,14 @@ impl TxyneApp {
             .selected_text(self.cfg.voice_lang.to_uppercase())
             .show_ui(ui, |ui| {
                 for l in voice::VOICE_LANGS {
-                    if ui.selectable_value(&mut self.cfg.voice_lang, l.to_string(), format!("{} {}", l.to_uppercase(), lang::name(l))).changed() {
+                    if ui
+                        .selectable_value(
+                            &mut self.cfg.voice_lang,
+                            l.to_string(),
+                            format!("{} {}", l.to_uppercase(), lang::name(l)),
+                        )
+                        .changed()
+                    {
                         self.cfg.save();
                     }
                 }
@@ -732,7 +842,11 @@ impl TxyneApp {
         let recording = self.recorder.is_some();
         let transcribing = self.stt_rx.is_some();
         let label = if recording {
-            let lvl = self.recorder.as_ref().map(|r| *r.level.lock().unwrap()).unwrap_or(0.0);
+            let lvl = self
+                .recorder
+                .as_ref()
+                .map(|r| *r.level.lock().unwrap())
+                .unwrap_or(0.0);
             let bars = ((lvl * 40.0).min(8.0)) as usize;
             format!("🔴 Listening {}", "■".repeat(bars.max(1)))
         } else if transcribing {
@@ -740,7 +854,11 @@ impl TxyneApp {
         } else {
             "🎤 Click to talk".to_string()
         };
-        let btn = egui::Button::new(label).fill(if recording { Color32::from_rgb(150, 40, 40) } else { ui.visuals().widgets.inactive.bg_fill });
+        let btn = egui::Button::new(label).fill(if recording {
+            Color32::from_rgb(150, 40, 40)
+        } else {
+            ui.visuals().widgets.inactive.bg_fill
+        });
         let r = ui.add_enabled(!transcribing, btn);
         let clicked = r.clicked();
         if clicked && !recording && !transcribing {
@@ -752,7 +870,9 @@ impl TxyneApp {
                 });
             }
             let ctx = self.ctx.clone();
-            self.recorder = Some(Recorder::start(self.cfg.mic_device.clone(), move || ctx.request_repaint()));
+            self.recorder = Some(Recorder::start(self.cfg.mic_device.clone(), move || {
+                ctx.request_repaint()
+            }));
         }
         if clicked && recording {
             let rec = self.recorder.take().unwrap();
@@ -921,8 +1041,15 @@ impl TxyneApp {
                 if (ui.add_enabled(parsed.is_some(), egui::Button::new("⬇ Download")).clicked() || enter) && parsed.is_some() {
                     let (repo, pattern) = parsed.clone().unwrap();
                     self.start_model_download(repo, pattern);
-                    self.custom_repo.clear();
+                    self.custom_repo = DEFAULT_MODEL.into();
                 }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Doporučeno pro větší kvalitu: ").weak().small());
+                if ui.small_button(RECOMMENDED_LARGE).clicked() {
+                    self.custom_repo = RECOMMENDED_LARGE.into();
+                }
+                ui.label(RichText::new("(~19.5 GB, potřebuje víc RAM a je pomalejší)").weak().small());
             });
 
             // Active downloads
@@ -962,10 +1089,27 @@ impl TxyneApp {
                 if ui.small_button("⟳").clicked() {
                     self.local = models::local_models();
                 }
-                if ui.small_button("📂 Open folder").clicked() {
-                    open_path(&crate::config::models_dir());
+            });
+            ui.horizontal(|ui| {
+                ui.label("Folder");
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.cfg.models_dir)
+                        .hint_text(crate::config::sub_dir("models").display().to_string())
+                        .desired_width(420.0),
+                );
+                field_menu(&r, &mut self.cfg.models_dir);
+                if r.lost_focus() {
+                    self.apply_models_dir();
+                }
+                if ui.button("Select Folder").clicked() {
+                    let start = crate::config::models_dir();
+                    if let Some(dir) = rfd::FileDialog::new().set_directory(start).pick_folder() {
+                        self.cfg.models_dir = dir.display().to_string();
+                        self.apply_models_dir();
+                    }
                 }
             });
+            ui.label(RichText::new("Share one folder of .gguf files between Txyne and other apps. Empty = the default folder.").weak().small());
             if self.local.is_empty() {
                 ui.label(RichText::new("No models yet.").weak());
             }
@@ -1029,6 +1173,36 @@ impl TxyneApp {
             let _ = tx.send(hw::probe());
             ctx.request_repaint();
         });
+    }
+
+    /// Trained context length of the selected local model (cached until the file or folder changes).
+    fn model_ctx_max(&mut self) -> Option<u32> {
+        if self.cfg.local_model.is_empty() {
+            return None;
+        }
+        let key = format!(
+            "{}|{}",
+            crate::config::models_dir().display(),
+            self.cfg.local_model
+        );
+        if let Some((k, v)) = &self.ctx_cache {
+            if *k == key {
+                return *v;
+            }
+        }
+        let v =
+            models::gguf_context_length(&crate::config::models_dir().join(&self.cfg.local_model));
+        self.ctx_cache = Some((key, v));
+        v
+    }
+
+    /// Saves the models folder from the field (or picker), then rescans the list.
+    fn apply_models_dir(&mut self) {
+        self.cfg.models_dir = self.cfg.models_dir.trim().to_string();
+        crate::config::set_models_override(&self.cfg.models_dir);
+        self.save();
+        self.local = models::local_models();
+        self.ctx_cache = None;
     }
 
     fn start_model_download(&mut self, repo: String, pattern: String) {
@@ -1159,7 +1333,18 @@ impl TxyneApp {
                         ui.end_row();
 
                         ui.label("Context size");
-                        changed |= ui.add(egui::Slider::new(&mut self.cfg.ctx_size, 2048..=32768).step_by(1024.0)).changed();
+                        ui.horizontal(|ui| {
+                            let max = self.model_ctx_max().unwrap_or(32768).max(2048);
+                            changed |= ui
+                                .add(egui::Slider::new(&mut self.cfg.ctx_size, 2048..=max).show_value(false).clamping(egui::SliderClamping::Never))
+                                .changed();
+                            changed |= ui.add(egui::DragValue::new(&mut self.cfg.ctx_size).speed(256.0).suffix(" tokenů")).changed();
+                            let note = match self.model_ctx_max() {
+                                Some(m) => format!("model podporuje {m}"),
+                                None => "model neznámý, max 32768".into(),
+                            };
+                            ui.label(RichText::new(note).weak().small());
+                        });
                         ui.end_row();
                         ui.label("CPU threads");
                         changed |= ui.add(egui::Slider::new(&mut self.cfg.threads, 0..=64).text("0 = auto")).changed();
@@ -1586,15 +1771,28 @@ impl TxyneApp {
         let latest = self.latest.as_ref().and_then(|r| r.as_ref().ok());
         match update::decide(latest) {
             update::Action::Upgrade(r) => {
-                let btn = egui::Button::new(RichText::new(format!("⬆ Update to {}", r.version)).strong().color(Color32::WHITE)).fill(accent());
-                if ui.add(btn).on_hover_text(r.notes.lines().take(6).collect::<Vec<_>>().join("\n")).clicked() {
+                let btn = egui::Button::new(
+                    RichText::new(format!("⬆ Update to {}", r.version))
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(accent());
+                if ui
+                    .add(btn)
+                    .on_hover_text(r.notes.lines().take(6).collect::<Vec<_>>().join("\n"))
+                    .clicked()
+                {
                     let p = Progress::new("Starting…");
                     self.update_prog = Some(p.clone());
                     std::thread::spawn(move || update::upgrade(r, p));
                 }
             }
             update::Action::Rollback(v) => {
-                if ui.small_button(format!("↩ Rollback to {v}")).on_hover_text("You are on the latest version").clicked() {
+                if ui
+                    .small_button(format!("↩ Rollback to {v}"))
+                    .on_hover_text("You are on the latest version")
+                    .clicked()
+                {
                     let p = Progress::new("Starting…");
                     self.update_prog = Some(p.clone());
                     std::thread::spawn(move || update::rollback(v, p));
@@ -1690,13 +1888,17 @@ impl eframe::App for TxyneApp {
         });
 
         // Close button → hide to tray (Quit is in the tray menu).
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.cfg.close_to_tray {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && self.cfg.close_to_tray
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             platform::hide_window();
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
         // Minimize → hide to tray as well (restore via tray icon or hotkey).
-        if self.cfg.hide_on_minimize && ctx.input(|i| i.viewport().minimized.unwrap_or(false)) && !self.quitting {
+        if self.cfg.hide_on_minimize
+            && ctx.input(|i| i.viewport().minimized.unwrap_or(false))
+            && !self.quitting
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             platform::hide_window();
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -1704,7 +1906,11 @@ impl eframe::App for TxyneApp {
         // Tray watchdog: if Windows dropped the icon, rebuild it.
         if cfg!(windows) && self.last_tray_check.elapsed() > Duration::from_secs(3) {
             self.last_tray_check = Instant::now();
-            let missing = self.tray.as_ref().map(|t| t.rect().is_none()).unwrap_or(true);
+            let missing = self
+                .tray
+                .as_ref()
+                .map(|t| t.rect().is_none())
+                .unwrap_or(true);
             self.tray_misses = if missing { self.tray_misses + 1 } else { 0 };
             if self.tray_misses >= 2 {
                 self.tray_misses = 0;
@@ -1749,14 +1955,26 @@ impl eframe::App for TxyneApp {
             ui.horizontal(|ui| {
                 if self.logo.is_none() {
                     let b = crate::brand::brand();
-                    let img = egui::ColorImage::from_rgba_unmultiplied([128, 128], &crate::brand::logo_scaled(128));
-                    self.logo = Some(ui.ctx().load_texture("logo", img, egui::TextureOptions::LINEAR));
+                    let img = egui::ColorImage::from_rgba_unmultiplied(
+                        [128, 128],
+                        &crate::brand::logo_scaled(128),
+                    );
+                    self.logo = Some(ui.ctx().load_texture(
+                        "logo",
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    ));
                     let _ = b;
                 }
                 if let Some(t) = &self.logo {
                     ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(26.0, 26.0)));
                 }
-                ui.label(RichText::new(&crate::brand::brand().name).strong().size(18.0).color(accent()));
+                ui.label(
+                    RichText::new(&crate::brand::brand().name)
+                        .strong()
+                        .size(18.0)
+                        .color(accent()),
+                );
                 ui.add_space(12.0);
                 ui.selectable_value(&mut self.tab, Tab::Translate, "Translate");
                 ui.selectable_value(&mut self.tab, Tab::Models, "Models");
@@ -1789,14 +2007,23 @@ impl eframe::App for TxyneApp {
 /// Progress bar whose full text is shown on hover (long labels are cut off in the bar).
 fn bar(ui: &mut egui::Ui, fraction: f32, width: f32, text: impl Into<String>) {
     let text = text.into();
-    ui.add(egui::ProgressBar::new(fraction).desired_width(width).text(text.clone())).on_hover_text(text);
+    ui.add(
+        egui::ProgressBar::new(fraction)
+            .desired_width(width)
+            .text(text.clone()),
+    )
+    .on_hover_text(text);
 }
 
 /// Red message, cut to fit the line, with the whole text on hover and a right-click "Copy".
 fn err_label(ui: &mut egui::Ui, text: impl Into<String>) {
     let text: String = text.into();
     let r = ui
-        .add(egui::Label::new(RichText::new(&text).color(Color32::from_rgb(230, 90, 90))).truncate().sense(egui::Sense::click()))
+        .add(
+            egui::Label::new(RichText::new(&text).color(Color32::from_rgb(230, 90, 90)))
+                .truncate()
+                .sense(egui::Sense::click()),
+        )
         .on_hover_text(&text);
     r.context_menu(|ui| {
         if ui.button("Copy").clicked() {
@@ -1811,7 +2038,10 @@ fn field_menu(r: &egui::Response, value: &mut String) -> bool {
     let mut changed = false;
     r.context_menu(|ui| {
         if ui.button("Paste").clicked() {
-            if let Some(t) = arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok()) {
+            if let Some(t) = arboard::Clipboard::new()
+                .ok()
+                .and_then(|mut c| c.get_text().ok())
+            {
                 value.push_str(t.trim());
                 changed = true;
             }
@@ -1838,7 +2068,11 @@ struct Check {
 }
 
 impl Check {
-    fn start(&mut self, ctx: &egui::Context, f: impl FnOnce() -> anyhow::Result<String> + Send + 'static) {
+    fn start(
+        &mut self,
+        ctx: &egui::Context,
+        f: impl FnOnce() -> anyhow::Result<String> + Send + 'static,
+    ) {
         let (tx, rx) = channel();
         self.rx = Some(rx);
         self.res = None;
@@ -1881,7 +2115,14 @@ fn accent() -> Color32 {
 /// Language dropdown with keyboard search: typing a letter jumps to the next language starting with it
 /// (repeat to go on), arrows move, Enter picks. `auto` adds a first "automatic" entry (code "auto"),
 /// `favs` are pinned right below it.
-fn lang_dropdown(ui: &mut egui::Ui, id: &str, value: &mut String, auto: Option<&str>, favs: &[String], width: f32) -> bool {
+fn lang_dropdown(
+    ui: &mut egui::Ui,
+    id: &str,
+    value: &mut String,
+    auto: Option<&str>,
+    favs: &[String],
+    width: f32,
+) -> bool {
     let selected = match (value.as_str(), auto) {
         ("auto", Some(a)) => a.to_string(),
         (v, _) => lang::name(v),
@@ -1901,61 +2142,83 @@ fn lang_dropdown(ui: &mut egui::Ui, id: &str, value: &mut String, auto: Option<&
     entries.extend(all);
 
     let mut changed = false;
-    egui::ComboBox::from_id_salt(id).width(width).selected_text(selected).show_ui(ui, |ui| {
-        let key = ui.id().with("kbd_cursor");
-        let mut cursor: Option<usize> = ui.data(|d| d.get_temp(key));
-        let before = cursor;
-        let mut commit = false;
-        let n = entries.len();
-        for e in ui.input(|i| i.events.clone()) {
-            match e {
-                egui::Event::Text(t) => {
-                    if let Some(c) = t.chars().next().filter(|c| c.is_alphabetic()) {
-                        let c = c.to_lowercase().next().unwrap_or(c);
-                        let start = cursor.map(|x| x + 1).unwrap_or(0);
-                        let hit = (0..n).map(|k| (start + k) % n).find(|&i| entries[i].1.to_lowercase().starts_with(c));
-                        if hit.is_some() {
-                            cursor = hit;
+    egui::ComboBox::from_id_salt(id)
+        .width(width)
+        .selected_text(selected)
+        .show_ui(ui, |ui| {
+            let key = ui.id().with("kbd_cursor");
+            let mut cursor: Option<usize> = ui.data(|d| d.get_temp(key));
+            let before = cursor;
+            let mut commit = false;
+            let n = entries.len();
+            for e in ui.input(|i| i.events.clone()) {
+                match e {
+                    egui::Event::Text(t) => {
+                        if let Some(c) = t.chars().next().filter(|c| c.is_alphabetic()) {
+                            let c = c.to_lowercase().next().unwrap_or(c);
+                            let start = cursor.map(|x| x + 1).unwrap_or(0);
+                            let hit = (0..n)
+                                .map(|k| (start + k) % n)
+                                .find(|&i| entries[i].1.to_lowercase().starts_with(c));
+                            if hit.is_some() {
+                                cursor = hit;
+                            }
                         }
                     }
+                    egui::Event::Key {
+                        key: egui::Key::ArrowDown,
+                        pressed: true,
+                        ..
+                    } => {
+                        cursor = Some(cursor.map(|x| (x + 1).min(n - 1)).unwrap_or(0));
+                    }
+                    egui::Event::Key {
+                        key: egui::Key::ArrowUp,
+                        pressed: true,
+                        ..
+                    } => {
+                        cursor = Some(cursor.map(|x| x.saturating_sub(1)).unwrap_or(0));
+                    }
+                    egui::Event::Key {
+                        key: egui::Key::Enter,
+                        pressed: true,
+                        ..
+                    } if cursor.is_some() => commit = true,
+                    _ => {}
                 }
-                egui::Event::Key { key: egui::Key::ArrowDown, pressed: true, .. } => {
-                    cursor = Some(cursor.map(|x| (x + 1).min(n - 1)).unwrap_or(0));
+            }
+            for (i, (code, name)) in entries.iter().enumerate() {
+                // Rules between the groups: automatic entry | pinned favourites | everything.
+                if (i == n_auto && n_auto > 0) || (i == n_pinned && n_pinned > n_auto) {
+                    ui.separator();
                 }
-                egui::Event::Key { key: egui::Key::ArrowUp, pressed: true, .. } => {
-                    cursor = Some(cursor.map(|x| x.saturating_sub(1)).unwrap_or(0));
+                let r = ui.selectable_label(*value == *code, name);
+                if cursor == Some(i) {
+                    ui.painter().rect_stroke(
+                        r.rect,
+                        3.0,
+                        egui::Stroke::new(1.5, accent()),
+                        egui::StrokeKind::Inside,
+                    );
+                    if cursor != before {
+                        r.scroll_to_me(Some(egui::Align::Center));
+                    }
                 }
-                egui::Event::Key { key: egui::Key::Enter, pressed: true, .. } if cursor.is_some() => commit = true,
-                _ => {}
-            }
-        }
-        for (i, (code, name)) in entries.iter().enumerate() {
-            // Rules between the groups: automatic entry | pinned favourites | everything.
-            if (i == n_auto && n_auto > 0) || (i == n_pinned && n_pinned > n_auto) {
-                ui.separator();
-            }
-            let r = ui.selectable_label(*value == *code, name);
-            if cursor == Some(i) {
-                ui.painter().rect_stroke(r.rect, 3.0, egui::Stroke::new(1.5, accent()), egui::StrokeKind::Inside);
-                if cursor != before {
-                    r.scroll_to_me(Some(egui::Align::Center));
+                if r.clicked() || (commit && cursor == Some(i)) {
+                    *value = code.clone();
+                    changed = true;
+                    cursor = None;
+                    ui.close();
                 }
             }
-            if r.clicked() || (commit && cursor == Some(i)) {
-                *value = code.clone();
-                changed = true;
-                cursor = None;
-                ui.close();
-            }
-        }
-        ui.data_mut(|d| {
-            if let Some(c) = cursor {
-                d.insert_temp(key, c);
-            } else {
-                d.remove::<usize>(key);
-            }
+            ui.data_mut(|d| {
+                if let Some(c) = cursor {
+                    d.insert_temp(key, c);
+                } else {
+                    d.remove::<usize>(key);
+                }
+            });
         });
-    });
     changed
 }
 
@@ -1986,8 +2249,13 @@ fn setup_style(ctx: &egui::Context) {
         ("segoe_symbol", "C:\\Windows\\Fonts\\seguisym.ttf"),
     ] {
         if let Ok(bytes) = std::fs::read(path) {
-            fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
-            let fam = fonts.families.entry(egui::FontFamily::Proportional).or_default();
+            fonts
+                .font_data
+                .insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
+            let fam = fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default();
             // Segoe UI first, Segoe UI Symbol right after it; egui's emoji fonts remain the last resort.
             let pos = if name == "segoe" { 0 } else { 1.min(fam.len()) };
             fam.insert(pos, name.into());
@@ -2017,7 +2285,11 @@ fn icon_rgba(size: u32) -> Vec<u8> {
 }
 
 pub fn window_icon() -> egui::IconData {
-    egui::IconData { rgba: icon_rgba(64), width: 64, height: 64 }
+    egui::IconData {
+        rgba: icon_rgba(64),
+        width: 64,
+        height: 64,
+    }
 }
 
 fn build_tray(tx: Sender<AppEvent>, ctx: egui::Context) -> Option<tray_icon::TrayIcon> {
@@ -2051,7 +2323,12 @@ fn build_tray(tx: Sender<AppEvent>, ctx: egui::Context) -> Option<tray_icon::Tra
     {
         let ctx = ctx.clone();
         TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
-            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = e
+            {
                 let _ = tx.send(AppEvent::Show);
                 platform::show_window();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -2062,7 +2339,10 @@ fn build_tray(tx: Sender<AppEvent>, ctx: egui::Context) -> Option<tray_icon::Tra
     let icon = tray_icon::Icon::from_rgba(icon_rgba(32), 32, 32).ok()?;
     TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip(&format!("{} – local translator", crate::brand::brand().name))
+        .with_tooltip(&format!(
+            "{} – local translator",
+            crate::brand::brand().name
+        ))
         .with_icon(icon)
         .build()
         .ok()

@@ -95,7 +95,13 @@ mod imp {
             key(0x43, true),
             key(VK_CONTROL, true),
         ];
-        unsafe { SendInput(seq.len() as u32, seq.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
+        unsafe {
+            SendInput(
+                seq.len() as u32,
+                seq.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            )
+        };
         let mut got = None;
         for _ in 0..15 {
             std::thread::sleep(std::time::Duration::from_millis(30));
@@ -119,7 +125,9 @@ mod imp {
 
     /// Register our AppUserModelID under HKCU so toasts show "Txyne" as sender.
     pub fn register_toast_app() {
-        let path = wide(&format!("Software\\Classes\\AppUserModelId\\{TOAST_APP_ID}"));
+        let path = wide(&format!(
+            "Software\\Classes\\AppUserModelId\\{TOAST_APP_ID}"
+        ));
         unsafe {
             let mut hk: HKEY = std::ptr::null_mut();
             if RegCreateKeyExW(

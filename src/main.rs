@@ -11,8 +11,8 @@ mod hw;
 mod lang;
 mod llm;
 mod models;
-mod update;
 mod platform;
+mod update;
 mod voice;
 
 fn main() -> eframe::Result<()> {
@@ -33,7 +33,11 @@ fn main() -> eframe::Result<()> {
             .with_icon(app::window_icon()),
         ..Default::default()
     };
-    let r = eframe::run_native(&brand::brand().name, options, Box::new(|cc| Ok(Box::new(app::TxyneApp::new(cc)))));
+    let r = eframe::run_native(
+        &brand::brand().name,
+        options,
+        Box::new(|cc| Ok(Box::new(app::TxyneApp::new(cc)))),
+    );
     // Make sure no helper thread (tray, hotkey, downloads) keeps the process alive after the window closes.
     if r.is_ok() {
         std::process::exit(0);

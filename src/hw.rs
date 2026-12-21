@@ -17,7 +17,12 @@ pub struct HwInfo {
 
 pub fn probe() -> HwInfo {
     use sysinfo::System;
-    let Ok(mut sys) = System::new() else { return HwInfo { bandwidth_gbs: bandwidth(), ..Default::default() } };
+    let Ok(mut sys) = System::new() else {
+        return HwInfo {
+            bandwidth_gbs: bandwidth(),
+            ..Default::default()
+        };
+    };
     sys.refresh_memory();
     sys.refresh_cpu_all();
     let cpu = sys
@@ -58,7 +63,9 @@ pub fn probe() -> HwInfo {
 fn bandwidth() -> f64 {
     let n = 64 * 1024 * 1024; // u64s = 512 MB
     let buf: Vec<u64> = (0..n as u64).collect();
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
     let chunk = n / threads;
     let mut best = 0.0f64;
     for _ in 0..3 {
@@ -68,7 +75,9 @@ fn bandwidth() -> f64 {
                 .chunks(chunk)
                 .map(|c| s.spawn(move || c.iter().fold(0u64, |a, &x| a.wrapping_add(x))))
                 .collect();
-            hs.into_iter().map(|h| h.join().unwrap()).fold(0, u64::wrapping_add)
+            hs.into_iter()
+                .map(|h| h.join().unwrap())
+                .fold(0, u64::wrapping_add)
         });
         std::hint::black_box(sum);
         let gbs = (n * 8) as f64 / t.elapsed().as_secs_f64() / 1e9;
@@ -108,7 +117,10 @@ impl HwInfo {
     pub fn has_discrete_gpu(&self) -> bool {
         self.gpus.iter().any(|g| {
             let g = g.to_lowercase();
-            g.contains("nvidia") || g.contains("radeon rx") || g.contains("arc a") || g.contains("arc b")
+            g.contains("nvidia")
+                || g.contains("radeon rx")
+                || g.contains("arc a")
+                || g.contains("arc b")
         })
     }
 

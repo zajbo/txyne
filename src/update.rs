@@ -3,8 +3,8 @@
 use crate::config::data_dir;
 use crate::download::{self, Progress};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const REPO: &str = "zajbo/txyne";
@@ -27,7 +27,10 @@ pub enum Action {
 }
 
 fn parse(v: &str) -> Vec<u64> {
-    v.trim_start_matches('v').split(['.', '-']).map(|p| p.parse().unwrap_or(0)).collect()
+    v.trim_start_matches('v')
+        .split(['.', '-'])
+        .map(|p| p.parse().unwrap_or(0))
+        .collect()
 }
 
 pub fn is_newer(candidate: &str, current: &str) -> bool {
@@ -36,23 +39,39 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 
 pub fn latest() -> anyhow::Result<Release> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let mut resp = match download::agent().get(&url).header("Accept", "application/vnd.github+json").call() {
+    let mut resp = match download::agent()
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .call()
+    {
         Err(ureq::Error::StatusCode(404)) => anyhow::bail!("no version published yet"),
         r => r?,
     };
     let v: serde_json::Value = resp.body_mut().read_json()?;
-    let tag = v["tag_name"].as_str().ok_or_else(|| anyhow::anyhow!("no release published yet"))?;
+    let tag = v["tag_name"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("no release published yet"))?;
     let asset = v["assets"]
         .as_array()
         .and_then(|a| {
             a.iter()
                 .find(|x| x["name"].as_str() == Some("txyne.exe"))
-                .or_else(|| a.iter().find(|x| x["name"].as_str().map(|n| n.ends_with(".exe")).unwrap_or(false)))
+                .or_else(|| {
+                    a.iter().find(|x| {
+                        x["name"]
+                            .as_str()
+                            .map(|n| n.ends_with(".exe"))
+                            .unwrap_or(false)
+                    })
+                })
         })
         .ok_or_else(|| anyhow::anyhow!("release {tag} has no .exe asset"))?;
     Ok(Release {
         version: tag.trim_start_matches('v').to_string(),
-        url: asset["browser_download_url"].as_str().unwrap_or_default().to_string(),
+        url: asset["browser_download_url"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
         size: asset["size"].as_u64().unwrap_or(0),
         notes: v["body"].as_str().unwrap_or_default().to_string(),
     })
@@ -67,7 +86,10 @@ fn backup_path(v: &str) -> PathBuf {
 
 /// Version stored for rollback (the one we upgraded from), if its file still exists.
 pub fn previous() -> Option<String> {
-    let v = std::fs::read_to_string(versions_dir().join("previous.txt")).ok()?.trim().to_string();
+    let v = std::fs::read_to_string(versions_dir().join("previous.txt"))
+        .ok()?
+        .trim()
+        .to_string();
     (!v.is_empty() && v != VERSION && backup_path(&v).exists()).then_some(v)
 }
 
@@ -107,7 +129,9 @@ fn swap_in(new: PathBuf) -> anyhow::Result<()> {
         let _ = std::fs::rename(&old, &cur);
         return Err(e.into());
     }
-    std::process::Command::new(&cur).arg("--restarted").spawn()?;
+    std::process::Command::new(&cur)
+        .arg("--restarted")
+        .spawn()?;
     Ok(())
 }
 

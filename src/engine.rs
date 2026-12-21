@@ -2,7 +2,7 @@
 //! on demand, runs it hidden on 127.0.0.1, keeps the model loaded for a
 //! configurable time and unloads it when idle / on exit.
 
-use crate::config::{engine_dir, models_dir, Config, EngineVariant};
+use crate::config::{Config, EngineVariant, engine_dir, models_dir};
 use crate::download::{self, Progress};
 use crate::llm;
 use crate::platform::{self, KillJob};
@@ -38,7 +38,11 @@ pub struct Engine {
 impl Engine {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            inner: Mutex::new(Inner { child: None, signature: String::new(), last_used: Instant::now() }),
+            inner: Mutex::new(Inner {
+                child: None,
+                signature: String::new(),
+                last_used: Instant::now(),
+            }),
             state: Mutex::new(EngineState::Stopped),
             job: KillJob::new(),
         })
@@ -69,9 +73,13 @@ impl Engine {
         if !model_path.exists() {
             anyhow::bail!("Model file not found: {}", model_path.display());
         }
-        let exe = server_exe(cfg.engine_variant)
-            .ok_or_else(|| anyhow::anyhow!("Engine not installed – click 'Install engine' in Settings."))?;
-        let sig = format!("{}|{}|{}|{:?}", cfg.local_model, cfg.ctx_size, cfg.threads, cfg.engine_variant);
+        let exe = server_exe(cfg.engine_variant).ok_or_else(|| {
+            anyhow::anyhow!("Engine not installed – click 'Install engine' in Settings.")
+        })?;
+        let sig = format!(
+            "{}|{}|{}|{:?}",
+            cfg.local_model, cfg.ctx_size, cfg.threads, cfg.engine_variant
+        );
         let root = format!("http://127.0.0.1:{}", cfg.port);
 
         let mut inner = self.inner.lock().unwrap();
@@ -98,16 +106,26 @@ impl Engine {
         };
         let mut cmd = Command::new(&exe);
         cmd.current_dir(exe.parent().unwrap())
-            .arg("-m").arg(&model_path)
+            .arg("-m")
+            .arg(&model_path)
             .args(["--host", "127.0.0.1", "--port", &cfg.port.to_string()])
             .args(["-c", &cfg.ctx_size.to_string()])
             .args(["-t", &threads.to_string()])
             .args(["-np", "1", "--no-webui", "--alias", &cfg.local_model])
-            .args(["-ngl", if cfg.engine_variant == EngineVariant::Vulkan { "999" } else { "0" }])
+            .args([
+                "-ngl",
+                if cfg.engine_variant == EngineVariant::Vulkan {
+                    "999"
+                } else {
+                    "0"
+                },
+            ])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         platform::no_window_flag(&mut cmd);
-        let child = cmd.spawn().map_err(|e| anyhow::anyhow!("Cannot start llama-server: {e}"))?;
+        let child = cmd
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("Cannot start llama-server: {e}"))?;
         if cfg.unload_on_exit {
             if let Some(j) = &self.job {
                 j.assign(&child);
@@ -131,7 +149,9 @@ impl Engine {
                 if let Some(c) = inner.child.as_mut() {
                     if let Ok(Some(status)) = c.try_wait() {
                         inner.child = None;
-                        let msg = format!("llama-server exited ({status}) – model too big or not compatible?");
+                        let msg = format!(
+                            "llama-server exited ({status}) – model too big or not compatible?"
+                        );
                         self.set_state(EngineState::Error(msg.clone()));
                         anyhow::bail!(msg);
                     }
@@ -193,7 +213,11 @@ fn variant_dir(v: EngineVariant) -> PathBuf {
 }
 
 pub fn server_exe(v: EngineVariant) -> Option<PathBuf> {
-    let name = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
+    let name = if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    };
     let p = variant_dir(v).join(name);
     p.exists().then_some(p)
 }

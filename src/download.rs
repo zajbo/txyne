@@ -133,7 +133,9 @@ pub fn extract_zip(zip_path: &Path, dest: &Path, strip_to: Option<&str>) -> anyh
     let mut z = zip::ZipArchive::new(f)?;
     for i in 0..z.len() {
         let mut e = z.by_index(i)?;
-        let Some(name) = e.enclosed_name() else { continue };
+        let Some(name) = e.enclosed_name() else {
+            continue;
+        };
         // Optionally keep only files whose name ends with `strip_to` (flatten).
         let out = match strip_to {
             Some(want) => {

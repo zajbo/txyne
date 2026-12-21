@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
-use transcribe_rs::onnx::parakeet::ParakeetModel;
 use transcribe_rs::onnx::Quantization;
+use transcribe_rs::onnx::parakeet::ParakeetModel;
 use transcribe_rs::{SpeechModel, TranscribeOptions};
 
 const ORT_VERSION: &str = "1.24.2"; // matches ort 2.0.0-rc.12
@@ -35,7 +35,9 @@ const NEMO128_OWN: &str = "nemo128.from-repo";
 const COMPLETE_MARKER: &str = "txyne-complete";
 
 /// Languages offered in the UI (Canary 1B v2 / Parakeet v3 cover all of them).
-pub const VOICE_LANGS: &[&str] = &["cs", "sk", "en", "de", "pl", "fr", "es", "it", "hu", "uk", "ru", "nl", "pt"];
+pub const VOICE_LANGS: &[&str] = &[
+    "cs", "sk", "en", "de", "pl", "fr", "es", "it", "hu", "uk", "ru", "nl", "pt",
+];
 
 /// Speech model families Txyne can run (NeMo ONNX exports in the onnx-asr layout).
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -46,8 +48,14 @@ enum Arch {
 
 /// "owner/repo", "owner/repo@revision" or a huggingface.co URL → (repo, revision).
 pub fn parse_spec(spec: &str) -> Option<(String, String)> {
-    let s = spec.trim().trim_start_matches("https://").trim_start_matches("http://");
-    let s = s.strip_prefix("huggingface.co/").unwrap_or(s).trim_end_matches('/');
+    let s = spec
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let s = s
+        .strip_prefix("huggingface.co/")
+        .unwrap_or(s)
+        .trim_end_matches('/');
     let (path, rev) = match s.split_once('@') {
         Some((p, r)) => (p, r.to_string()),
         None => match s.split_once("/tree/") {
@@ -65,7 +73,13 @@ pub fn parse_spec(spec: &str) -> Option<(String, String)> {
 
 /// Canonical form saved in the config: "owner/repo" or "owner/repo@revision".
 pub fn normalize_spec(spec: &str) -> Option<String> {
-    parse_spec(spec).map(|(repo, rev)| if rev == "main" { repo } else { format!("{repo}@{rev}") })
+    parse_spec(spec).map(|(repo, rev)| {
+        if rev == "main" {
+            repo
+        } else {
+            format!("{repo}@{rev}")
+        }
+    })
 }
 
 /// Short display name, e.g. "canary-1b-v2-onnx".
@@ -76,7 +90,11 @@ pub fn display_name(spec: &str) -> String {
 }
 
 fn ort_dll() -> PathBuf {
-    voice_dir().join(if cfg!(windows) { "onnxruntime.dll" } else { "libonnxruntime.so" })
+    voice_dir().join(if cfg!(windows) {
+        "onnxruntime.dll"
+    } else {
+        "libonnxruntime.so"
+    })
 }
 
 fn model_dir(spec: &str) -> PathBuf {
@@ -87,7 +105,13 @@ fn model_dir(spec: &str) -> PathBuf {
     let name: String = spec
         .trim()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     voice_dir().join(name)
 }
@@ -97,7 +121,10 @@ fn has_onnx(dir: &std::path::Path, base: &str) -> bool {
 }
 
 fn detect_arch(dir: &std::path::Path) -> Option<Arch> {
-    if !dir.join("vocab.txt").exists() || !dir.join("nemo128.onnx").exists() || !has_onnx(dir, "encoder-model") {
+    if !dir.join("vocab.txt").exists()
+        || !dir.join("nemo128.onnx").exists()
+        || !has_onnx(dir, "encoder-model")
+    {
         return None;
     }
     if has_onnx(dir, "decoder_joint-model") {
@@ -113,7 +140,10 @@ fn detect_arch(dir: &std::path::Path) -> Option<Arch> {
 /// Deleting it makes the next download fetch only the right copy.
 fn has_wrong_preprocessor(dir: &std::path::Path) -> bool {
     let f = dir.join("nemo128.onnx");
-    !dir.join(NEMO128_OWN).exists() && std::fs::metadata(&f).map(|m| m.len() != NEMO128_SIZE).unwrap_or(false)
+    !dir.join(NEMO128_OWN).exists()
+        && std::fs::metadata(&f)
+            .map(|m| m.len() != NEMO128_SIZE)
+            .unwrap_or(false)
 }
 
 pub fn is_installed(spec: &str) -> bool {
@@ -123,7 +153,8 @@ pub fn is_installed(spec: &str) -> bool {
         let _ = std::fs::remove_file(dir.join(COMPLETE_MARKER));
         return false;
     }
-    let complete = dir.join(COMPLETE_MARKER).exists() || (spec.trim() == CANARY_VOICE_MODEL && detect_arch(&dir).is_some());
+    let complete = dir.join(COMPLETE_MARKER).exists()
+        || (spec.trim() == CANARY_VOICE_MODEL && detect_arch(&dir).is_some());
     ort_dll().exists() && complete
 }
 
@@ -133,13 +164,19 @@ pub fn remote_revision(spec: &str) -> anyhow::Result<String> {
     let url = format!("https://huggingface.co/api/models/{repo}/revision/{rev}");
     let mut resp = download::agent().get(&url).call()?;
     let v: serde_json::Value = resp.body_mut().read_json()?;
-    v["sha"].as_str().map(String::from).ok_or_else(|| anyhow::anyhow!("no revision info"))
+    v["sha"]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| anyhow::anyhow!("no revision info"))
 }
 
 /// Commit id the installed copy was downloaded from (unknown for installs made before v0.3).
 pub fn installed_revision(spec: &str) -> Option<String> {
     let s = std::fs::read_to_string(model_dir(spec).join(COMPLETE_MARKER)).ok()?;
-    s.lines().nth(1).map(|l| l.trim().to_string()).filter(|l| !l.is_empty())
+    s.lines()
+        .nth(1)
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
 }
 
 /// Deletes the downloaded model files (ONNX Runtime stays), e.g. before downloading a newer copy.
@@ -160,7 +197,10 @@ fn hf_tree(repo: &str, rev: &str) -> anyhow::Result<Vec<(String, u64)>> {
         .iter()
         .filter_map(|f| {
             let p = f["path"].as_str()?;
-            let size = f["lfs"]["size"].as_u64().or(f["size"].as_u64()).unwrap_or(0);
+            let size = f["lfs"]["size"]
+                .as_u64()
+                .or(f["size"].as_u64())
+                .unwrap_or(0);
             Some((p.to_string(), size))
         })
         .collect())
@@ -169,7 +209,11 @@ fn hf_tree(repo: &str, rev: &str) -> anyhow::Result<Vec<(String, u64)>> {
 /// Picks the files to download: int8 weights where available, otherwise fp32 (+ external data).
 fn plan_files(tree: &[(String, u64)]) -> anyhow::Result<Vec<(String, u64)>> {
     let has = |p: &str| tree.iter().any(|(f, _)| f == p);
-    if tree.iter().any(|(f, _)| f.to_lowercase().ends_with(".gguf") || f.to_lowercase().ends_with(".bin")) && !tree.iter().any(|(f, _)| f.ends_with(".onnx")) {
+    if tree
+        .iter()
+        .any(|(f, _)| f.to_lowercase().ends_with(".gguf") || f.to_lowercase().ends_with(".bin"))
+        && !tree.iter().any(|(f, _)| f.ends_with(".onnx"))
+    {
         anyhow::bail!(
             "This is a GGUF/Whisper model (like the ones Handy uses now). Txyne runs ONNX models only. \
              Use e.g. istupakov/canary-1b-v2-onnx@onnx-asr-v0.13 (default) or istupakov/parakeet-tdt-0.6b-v3-onnx@onnx-asr-v0.13"
@@ -204,13 +248,18 @@ fn plan_files(tree: &[(String, u64)]) -> anyhow::Result<Vec<(String, u64)>> {
     if has("nemo128.onnx") {
         want.push("nemo128.onnx".into());
     }
-    Ok(tree.iter().filter(|(p, _)| want.contains(p)).cloned().collect())
+    Ok(tree
+        .iter()
+        .filter(|(p, _)| want.contains(p))
+        .cloned()
+        .collect())
 }
 
 /// Download ONNX Runtime DLL + the speech model `spec`. Worker thread.
 pub fn install(spec: String, p: Arc<Progress>) {
     let r = (|| -> anyhow::Result<()> {
-        let (repo, rev) = parse_spec(&spec).ok_or_else(|| anyhow::anyhow!("Invalid model name '{spec}' – use owner/repo"))?;
+        let (repo, rev) = parse_spec(&spec)
+            .ok_or_else(|| anyhow::anyhow!("Invalid model name '{spec}' – use owner/repo"))?;
         // 1) Model file list first, so a typo fails fast.
         p.set_label(&format!("Resolving {repo}…"));
         let files = plan_files(&hf_tree(&repo, &rev)?)?;
@@ -232,15 +281,26 @@ pub fn install(spec: String, p: Arc<Progress>) {
         let dir = model_dir(&spec);
         let mut urls: Vec<(String, String, u64)> = files
             .iter()
-            .map(|(f, size)| (f.clone(), format!("https://huggingface.co/{repo}/resolve/{rev}/{f}"), *size))
+            .map(|(f, size)| {
+                (
+                    f.clone(),
+                    format!("https://huggingface.co/{repo}/resolve/{rev}/{f}"),
+                    *size,
+                )
+            })
             .collect();
         if urls.iter().any(|(f, _, _)| f == "nemo128.onnx") {
             std::fs::create_dir_all(&dir)?;
             std::fs::write(dir.join(NEMO128_OWN), "")?;
         } else {
-            urls.push(("nemo128.onnx".into(), NEMO128_URL.into(), download::head_size(NEMO128_URL)));
+            urls.push((
+                "nemo128.onnx".into(),
+                NEMO128_URL.into(),
+                download::head_size(NEMO128_URL),
+            ));
         }
-        p.total.store(urls.iter().map(|u| u.2).sum(), Ordering::Relaxed);
+        p.total
+            .store(urls.iter().map(|u| u.2).sum(), Ordering::Relaxed);
         p.done.store(0, Ordering::Relaxed);
         let mut base = 0;
         for (f, url, size) in &urls {
@@ -284,7 +344,11 @@ pub struct Transcriber {
 
 impl Transcriber {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { model: Mutex::new(None), loaded: AtomicBool::new(false), loading: AtomicBool::new(false) })
+        Arc::new(Self {
+            model: Mutex::new(None),
+            loaded: AtomicBool::new(false),
+            loading: AtomicBool::new(false),
+        })
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -307,8 +371,14 @@ impl Transcriber {
             let r = init_ort().and_then(|_| -> anyhow::Result<Model> {
                 let q = Quantization::Int8; // falls back to fp32 files when no int8 exist
                 Ok(match detect_arch(&dir) {
-                    Some(Arch::Canary) => Model::Canary(crate::canary::Canary::load(&dir).map_err(|e| anyhow::anyhow!("load voice model: {e}"))?),
-                    Some(Arch::Parakeet) => Model::Parakeet(ParakeetModel::load(&dir, &q).map_err(|e| anyhow::anyhow!("load voice model: {e}"))?),
+                    Some(Arch::Canary) => Model::Canary(
+                        crate::canary::Canary::load(&dir)
+                            .map_err(|e| anyhow::anyhow!("load voice model: {e}"))?,
+                    ),
+                    Some(Arch::Parakeet) => Model::Parakeet(
+                        ParakeetModel::load(&dir, &q)
+                            .map_err(|e| anyhow::anyhow!("load voice model: {e}"))?,
+                    ),
                     None => anyhow::bail!("voice model {spec} is incomplete – download it again"),
                 })
             });
@@ -331,10 +401,17 @@ impl Transcriber {
         let (_, model) = m.as_mut().unwrap();
         let err = |e: transcribe_rs::TranscribeError| anyhow::anyhow!("transcribe: {e}");
         let text = match model {
-            Model::Parakeet(p) => p
-                .transcribe(samples, &TranscribeOptions { language: Some(lang.to_string()), ..Default::default() })
+            Model::Parakeet(p) => {
+                p.transcribe(
+                    samples,
+                    &TranscribeOptions {
+                        language: Some(lang.to_string()),
+                        ..Default::default()
+                    },
+                )
                 .map_err(err)?
-                .text,
+                .text
+            }
             Model::Canary(c) => c.transcribe(samples, lang)?,
         };
         Ok(text.trim().to_string())
@@ -364,7 +441,11 @@ impl Recorder {
             let r = record(&device, stop_rx, lvl, wake);
             let _ = done_tx.send(r);
         });
-        Self { stop_tx, done_rx, level }
+        Self {
+            stop_tx,
+            done_rx,
+            level,
+        }
     }
 
     /// Stop and return 16 kHz mono samples.
@@ -380,7 +461,10 @@ impl Recorder {
 pub fn input_devices() -> Vec<String> {
     cpal::default_host()
         .input_devices()
-        .map(|d| d.filter_map(|d| d.description().ok().map(|x| x.name().to_string())).collect())
+        .map(|d| {
+            d.filter_map(|d| d.description().ok().map(|x| x.name().to_string()))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -448,7 +532,12 @@ fn record(
         cpal::SampleFormat::U16 => dev.build_input_stream::<u16, _, _>(
             cfg,
             move |d: &[u16], _| {
-                push(&b, &l, channels, d.iter().map(|&s| (s as f32 - 32768.0) / 32768.0))
+                push(
+                    &b,
+                    &l,
+                    channels,
+                    d.iter().map(|&s| (s as f32 - 32768.0) / 32768.0),
+                )
             },
             err,
             None,
@@ -473,7 +562,11 @@ fn record(
         let g = 0.7 / peak;
         out.iter_mut().for_each(|s| *s *= g);
     }
-    *LAST_STATS.lock().unwrap() = Some(RecStats { device_rate: rate, channels: channels as u16, raw_peak });
+    *LAST_STATS.lock().unwrap() = Some(RecStats {
+        device_rate: rate,
+        channels: channels as u16,
+        raw_peak,
+    });
     let _ = write_wav(&last_recording_path(), &out);
     Ok(out)
 }
@@ -567,27 +660,59 @@ mod tests {
 
     #[test]
     fn specs() {
-        assert_eq!(normalize_spec("https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/").as_deref(), Some("istupakov/parakeet-tdt-0.6b-v3-onnx"));
-        assert_eq!(normalize_spec(DEFAULT_VOICE_MODEL).as_deref(), Some(DEFAULT_VOICE_MODEL));
-        assert_eq!(normalize_spec("huggingface.co/a/b/tree/v1").as_deref(), Some("a/b@v1"));
+        assert_eq!(
+            normalize_spec("https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/")
+                .as_deref(),
+            Some("istupakov/parakeet-tdt-0.6b-v3-onnx")
+        );
+        assert_eq!(
+            normalize_spec(DEFAULT_VOICE_MODEL).as_deref(),
+            Some(DEFAULT_VOICE_MODEL)
+        );
+        assert_eq!(
+            normalize_spec("huggingface.co/a/b/tree/v1").as_deref(),
+            Some("a/b@v1")
+        );
         assert_eq!(normalize_spec("nonsense"), None);
     }
 
     #[test]
     fn plan_prefers_int8() {
-        let tree: Vec<(String, u64)> = ["vocab.txt", "encoder-model.onnx", "encoder-model.onnx.data", "encoder-model.int8.onnx", "decoder_joint-model.int8.onnx", "nemo128.onnx", "README.md"]
-            .iter()
-            .map(|f| (f.to_string(), 1))
+        let tree: Vec<(String, u64)> = [
+            "vocab.txt",
+            "encoder-model.onnx",
+            "encoder-model.onnx.data",
+            "encoder-model.int8.onnx",
+            "decoder_joint-model.int8.onnx",
+            "nemo128.onnx",
+            "README.md",
+        ]
+        .iter()
+        .map(|f| (f.to_string(), 1))
+        .collect();
+        let files: Vec<String> = plan_files(&tree)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.0)
             .collect();
-        let files: Vec<String> = plan_files(&tree).unwrap().into_iter().map(|f| f.0).collect();
-        assert_eq!(files, ["vocab.txt", "encoder-model.int8.onnx", "decoder_joint-model.int8.onnx", "nemo128.onnx"]);
+        assert_eq!(
+            files,
+            [
+                "vocab.txt",
+                "encoder-model.int8.onnx",
+                "decoder_joint-model.int8.onnx",
+                "nemo128.onnx"
+            ]
+        );
         assert!(plan_files(&[("model.onnx".to_string(), 1)]).is_err());
     }
 
     #[test]
     fn resample_48k() {
         // 1 s of a 440 Hz tone at 48 kHz → 16 000 samples, amplitude kept.
-        let x: Vec<f32> = (0..48_000).map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5).collect();
+        let x: Vec<f32> = (0..48_000)
+            .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+            .collect();
         let y = resample(&x, 48_000, 16_000);
         assert_eq!(y.len(), 16_000);
         let peak = y.iter().fold(0.0f32, |m, s| m.max(s.abs()));
