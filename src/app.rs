@@ -933,11 +933,11 @@ impl TxyneApp {
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Doporučeno pro větší kvalitu: ").weak().small());
+                ui.label(RichText::new("Recommended for higher quality: ").weak().small());
                 if ui.small_button(RECOMMENDED_LARGE).clicked() {
                     self.custom_repo = RECOMMENDED_LARGE.into();
                 }
-                ui.label(RichText::new("(~19.5 GB, potřebuje víc RAM a je pomalejší)").weak().small());
+                ui.label(RichText::new("(~19.5 GB, needs more RAM and is slower)").weak().small());
             });
 
             // Active downloads
@@ -1221,10 +1221,10 @@ impl TxyneApp {
                             changed |= ui
                                 .add(egui::Slider::new(&mut self.cfg.ctx_size, 2048..=max).show_value(false).clamping(egui::SliderClamping::Never))
                                 .changed();
-                            changed |= ui.add(egui::DragValue::new(&mut self.cfg.ctx_size).speed(256.0).suffix(" tokenů")).changed();
+                            changed |= ui.add(egui::DragValue::new(&mut self.cfg.ctx_size).speed(256.0).suffix(" tokens")).changed();
                             let note = match self.model_ctx_max() {
-                                Some(m) => format!("model podporuje {m}"),
-                                None => "model neznámý, max 32768".into(),
+                                Some(m) => format!("model supports {m}"),
+                                None => "model unknown, max 32768".into(),
                             };
                             ui.label(RichText::new(note).weak().small());
                         });
