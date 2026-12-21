@@ -38,6 +38,9 @@ It translates text with an AI model that lives **on your PC**, so your texts sta
 3. In the app open the **Settings** tab → **Install engine**. Wait until it says *installed* (about 30 MB).
 4. Open the **Models** tab → **Test this computer**. After a moment Txyne shows up to three models that suit your computer. Click **Download** next to one of them and wait (small models take minutes, big ones longer).
    Want a specific model? Paste its full Hugging Face name, e.g. `tencent/Hy-MT3-7B-GGUF`, into **Download any model from Hugging Face** (add `:Q8_0` to pick a quantization).
+   The box is preset to **`tencent/Hy-MT3-7B-GGUF:Q4_K_M`**, so one click on **Download** is enough. The larger **`tencent/Hy-MT3-30B-A3B-GGUF:Q4_K_M`** (about 19.5 GB, needs more RAM and is slower) is recommended for better quality; the hint under the box fills it in.
+   **Models folder:** the **Folder** field shows where `.gguf` files are stored. Use **Select Folder** to share one folder with other apps (for example LM Studio) and avoid downloading the same model twice. Empty = the default `%LOCALAPPDATA%\Txyne\models`.
+   **Context size** (Settings → Local model): the slider goes up to the context length the selected model was trained for, read from the model file. The number next to it accepts any value, so you can type a larger one; memory use grows with the context.
 5. Go back to **Translate**, type something and press **Ctrl+Enter**. Done! 🎉
 
 > Already have **Ollama** or **LM Studio**? In *Settings* choose *API endpoint* and paste its address. You can skip steps 3 and 4.

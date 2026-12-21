@@ -4,4 +4,5 @@ tagline  = "InterGalactic Multi-Purpose-Entity Know-It-All. (Just like your tchy
 accent   = "#7C5CFF"                     # buttons, selection, highlights
 vendor   = ""                            # optional "Prepared for ..." line in About
 website  = "https://github.com/zajbo/txyne"
+intro    = ""                            # optional animated ]word[ logo in the tab bar and About; the word goes between the brackets (empty = off)
 # logo.png (square, transparent background, 256x256 or larger) lives next to this file

@@ -38,6 +38,9 @@ Překládá pomocí umělé inteligence, která běží **ve vašem počítači*
 3. V programu otevřete záložku **Settings** → **Install engine**. Počkejte, až se objeví *installed* (asi 30 MB).
 4. Otevřete záložku **Models** → **Test this computer**. Za chvíli se ukážou až tři modely vhodné pro váš počítač. U jednoho klikněte na **Download** a počkejte (malé modely minuty, velké déle).
    Chcete konkrétní model? Vložte jeho celý název z Hugging Face, např. `tencent/Hy-MT3-7B-GGUF`, do pole **Download any model from Hugging Face** (pro jinou kvantizaci přidejte `:Q8_0`).
+   Pole je předvyplněné na **`tencent/Hy-MT3-7B-GGUF:Q4_K_M`**, stačí tedy kliknout na **Download**. Větší **`tencent/Hy-MT3-30B-A3B-GGUF:Q4_K_M`** (asi 19,5 GB, potřebuje víc RAM a je pomalejší) doporučujeme kvůli kvalitě; nápověda pod polem ji vyplní.
+   **Složka modelů:** pole **Folder** ukazuje, kde se ukládají `.gguf` soubory. Tlačítkem **Select Folder** můžete sdílet jednu složku s dalšími aplikacemi (např. LM Studio) a nestahovat stejný model dvakrát. Prázdné pole = výchozí `%LOCALAPPDATA%\Txyne\models`.
+   **Velikost kontextu** (Settings → lokální model): posuvník jde až do délky kontextu, na kterou byl vybraný model trénovaný, a čte se ze souboru modelu. Číslo vedle něj přijme libovolnou hodnotu, takže můžete zadat větší; s kontextem roste paměť.
 5. Vraťte se na **Translate**, napište větu a stiskněte **Ctrl+Enter**. Hotovo! 🎉
 
 > Máte už **Ollamu** nebo **LM Studio**? V *Settings* zvolte *API endpoint* a vložte jeho adresu. Kroky 3 a 4 přeskočíte.
