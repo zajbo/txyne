@@ -16,11 +16,14 @@ cpal = "0.18.2"
 dirs = "7.0.0"
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard", "links"] }
 egui = { version = "0.38.1", features = ["monochrome_emoji_fonts"] }
+encoding_rs = "0.8.44"
 global-hotkey = "0.11.0"
 log = "0.4.35"
 ndarray = "0.17"
 ort = { version = "=2.0.0-rc.12", features = ["load-dynamic"] }
+pdf-extract = "0.12.1"
 png = "0.17"
+quick-xml = "0.43.0"
 raw-window-handle = "0.6"
 rfd = "0.18.0"
 serde = { version = "1.0.230", features = ["derive"] }

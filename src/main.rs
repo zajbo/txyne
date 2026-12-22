@@ -5,6 +5,7 @@ mod app;
 mod brand;
 mod canary;
 mod config;
+mod docs;
 mod download;
 mod engine;
 mod hw;

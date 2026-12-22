@@ -77,6 +77,10 @@ pub struct TxyneApp {
     last_pair: (String, String),
     error: Option<String>,
     focus_input: bool,
+    /// Background read of a dropped document into the input field.
+    doc_load: Check,
+    /// File name of the document currently shown in the input field.
+    doc_name: Option<String>,
 
     // engine & resources
     engine: Arc<Engine>,
@@ -202,6 +206,8 @@ impl TxyneApp {
             last_pair: (String::new(), String::new()),
             error: None,
             focus_input: true,
+            doc_load: Check::default(),
+            doc_name: None,
             engine: Engine::new(),
             sys: sysinfo::System::new().ok(),
             last_sys: Instant::now() - Duration::from_secs(10),
@@ -293,6 +299,18 @@ impl TxyneApp {
         }
         let src = self.source_code();
         lang::smart_target(&src, &self.cfg.primary_lang, &self.cfg.secondary_lang)
+    }
+
+    /// Reads a dropped document in the background; the text then replaces the input field.
+    fn start_document(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.tab = Tab::Translate;
+        self.error = None;
+        self.doc_name = Some(name);
+        self.doc_load.start(ctx, move || crate::docs::read_text(&path));
     }
 
     fn start_translation(&mut self) {
@@ -509,6 +527,21 @@ impl TxyneApp {
     }
 
     fn poll_misc(&mut self) {
+        self.doc_load.poll();
+        if let Some(r) = self.doc_load.res.take() {
+            match r {
+                Ok(text) => {
+                    self.input = text;
+                    self.output.clear();
+                    self.error = None;
+                    self.focus_input = true;
+                }
+                Err(e) => {
+                    self.doc_name = None;
+                    self.error = Some(e);
+                }
+            }
+        }
         if let Some(rx) = &self.latest_rx {
             if let Ok(r) = rx.try_recv() {
                 self.latest = Some(r);
@@ -641,7 +674,7 @@ impl TxyneApp {
         ui.add_space(6.0);
 
         let avail = ui.available_size();
-        let pane_h = (avail.y - 44.0).max(120.0);
+        let pane_h = (avail.y - 70.0).max(120.0);
         let pane_w = (avail.x - 12.0) / 2.0;
         ui.horizontal_top(|ui| {
             // ---- left: input
@@ -661,14 +694,29 @@ impl TxyneApp {
                         }
                     });
                 });
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Drop a file here to read it: {}.", crate::docs::FORMATS))
+                            .weak()
+                            .small(),
+                    )
+                    .wrap(),
+                );
                 ui.horizontal(|ui| {
                     self.ui_mic(ui);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Clear").clicked() {
                             self.input.clear();
                             self.output.clear();
+                            self.doc_name = None;
                         }
                         ui.label(RichText::new(format!("{} chars", self.input.chars().count())).weak().small());
+                        if self.doc_load.busy() {
+                            ui.spinner();
+                            ui.label(RichText::new("Reading file…").weak().small());
+                        } else if let Some(name) = &self.doc_name {
+                            ui.label(RichText::new(format!("From: {name}")).weak().small());
+                        }
                     });
                 });
             });
@@ -1634,6 +1682,30 @@ impl TxyneApp {
                     ui.end_row();
                 }
             });
+            section(ui, "Readable document formats");
+            ui.label(RichText::new("Drop a file on the Translate tab and its text is loaded into the input field. Everything is read by libraries built into the program, so nothing is downloaded.").weak().small());
+            ui.add_space(6.0);
+            egui::Grid::new("formats").num_columns(2).striped(true).spacing([18.0, 6.0]).show(ui, |ui| {
+                ui.strong("Format");
+                ui.strong("How the text is read");
+                ui.end_row();
+                let rows: [(&str, &str); 9] = [
+                    ("PDF", "Text layer of the PDF (scanned pages need OCR, not supported yet)"),
+                    ("DOCX", "Word document XML inside the file (paragraphs, tabs, line breaks)"),
+                    ("ODT", "OpenDocument XML inside the file (paragraphs, headings, spaces)"),
+                    ("EPUB", "Chapters in reading order, with markup removed"),
+                    ("RTF", "Built-in RTF reader (Windows-1250 or 1252 characters)"),
+                    ("TXT · MD · CSV · JSON", "Plain text as is (UTF-8, or Windows-1250 when not UTF-8)"),
+                    ("HTML", "Tags, scripts and styles removed, entities decoded"),
+                    ("SRT · VTT", "Subtitle text only, without numbers and timestamps"),
+                    ("Other files", "Not read; the file is rejected with a message"),
+                ];
+                for (f, how) in rows {
+                    ui.label(f);
+                    ui.label(RichText::new(how).weak());
+                    ui.end_row();
+                }
+            });
             ui.add_space(8.0);
             if !b.website.is_empty() {
                 ui.hyperlink_to(&b.website, &b.website);
@@ -1803,6 +1875,29 @@ impl eframe::App for TxyneApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Files dropped on the window are read into the input field.
+        let dropped: Option<std::path::PathBuf> = ctx.input(|i| {
+            i.raw.dropped_files.iter().find_map(|f| {
+                let p = f.path();
+                (!p.as_os_str().is_empty()).then(|| p.to_path_buf())
+            })
+        });
+        if let Some(path) = dropped {
+            self.start_document(&ctx, path);
+        }
+        // While a file is held over the window, show where it goes.
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let rect = ctx.content_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop_hint")));
+            painter.rect_filled(rect, 0.0, Color32::from_black_alpha(160));
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Drop the document to read its text",
+                egui::FontId::proportional(22.0),
+                Color32::WHITE,
+            );
+        }
         // Shortcuts
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)) {
             self.start_translation();
