@@ -1,6 +1,6 @@
 [package]
 name = "txyne"
-version = "0.2.0"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
 description = "Txyne – InterGalactic Multi-Purpose-Entity Know-It-All: a lightweight helper powered by local LLMs (translation, voice input)"
