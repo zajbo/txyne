@@ -1957,6 +1957,8 @@ impl TxyneApp {
     // ------------------------------------------------------------ status bar
 
     fn ui_status(&mut self, ui: &mut egui::Ui) {
+        // The whole status line uses the small text style, so the bar stays slim.
+        ui.style_mut().override_text_style = Some(egui::TextStyle::Small);
         ui.horizontal(|ui| {
             match self.cfg.backend {
                 Backend::Local => {
@@ -1969,7 +1971,7 @@ impl TxyneApp {
                     if matches!(self.engine.state(), EngineState::Loading(_)) {
                         ui.spinner();
                     } else {
-                        ui.label(RichText::new("•").color(dot).size(14.0));
+                        ui.label(RichText::new("•").color(dot).size(11.0));
                     }
                     let model = if self.cfg.local_model.is_empty() { "no model" } else { self.cfg.local_model.as_str() };
                     if matches!(self.engine.state(), EngineState::Loading(_)) {
@@ -1982,7 +1984,7 @@ impl TxyneApp {
                     }
                 }
                 Backend::Api => {
-                    ui.label(RichText::new("•").color(Color32::from_rgb(90, 160, 240)).size(14.0));
+                    ui.label(RichText::new("•").color(Color32::from_rgb(90, 160, 240)).size(11.0));
                     let model = if self.cfg.api_model.is_empty() { "(default)" } else { self.cfg.api_model.as_str() };
                     ui.label(RichText::new(format!("API {} · {model}", self.cfg.api_url)).small());
                 }
@@ -2132,9 +2134,9 @@ impl eframe::App for TxyneApp {
             ui.add_space(2.0);
         });
         egui::Panel::bottom("status").show(ui, |ui| {
-            ui.add_space(2.0);
+            ui.add_space(0.0);
             self.ui_status(ui);
-            ui.add_space(2.0);
+            ui.add_space(0.0);
         });
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
             Tab::Translate => self.ui_translate(ui),
