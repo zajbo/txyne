@@ -435,7 +435,9 @@ impl TxyneApp {
                 None => {
                     let all = lang::all();
                     let codes: Vec<&str> = all.iter().map(|l| l.0.as_str()).collect();
-                    let s = llm::detect_language(&base, &key, &model, &text, &codes)
+                    // A sample is enough to name the language and keeps long documents within the model's context.
+                    let sample: String = text.chars().take(1500).collect();
+                    let s = llm::detect_language(&base, &key, &model, &sample, &codes)
                         .unwrap_or_else(|_| hint.clone());
                     let _ = tx.send(LlmEvent::Detected(s.clone()));
                     ctx.request_repaint();
@@ -454,16 +456,16 @@ impl TxyneApp {
                 .system_prompt
                 .replace("{source}", &src_name)
                 .replace("{target}", &lang::name(&tgt));
-            let req = llm::Request {
+            let template = llm::Request {
                 base_url: base,
                 api_key: key,
                 model,
                 system,
-                user: text,
+                user: String::new(),
                 temperature: cfg.temperature,
             };
             let c2 = ctx.clone();
-            llm::stream(req, tx, cancel, move || c2.request_repaint());
+            llm::translate_chunks(template, &text, tx, cancel, move || c2.request_repaint());
             engine.touch();
         });
     }
@@ -797,6 +799,14 @@ impl TxyneApp {
                 if !self.queue.is_empty() {
                     self.ui_queue(ui);
                 }
+                if self.reading_single {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Reading file…").weak().small());
+                    });
+                } else if let Some(name) = &self.doc_name {
+                    ui.add(egui::Label::new(RichText::new(format!("From: {name}")).weak().small()).truncate());
+                }
                 ui.horizontal(|ui| {
                     self.ui_mic(ui);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -806,12 +816,6 @@ impl TxyneApp {
                             self.doc_name = None;
                         }
                         ui.label(RichText::new(format!("{} chars", self.input.chars().count())).weak().small());
-                        if self.reading_single {
-                            ui.spinner();
-                            ui.label(RichText::new("Reading file…").weak().small());
-                        } else if let Some(name) = &self.doc_name {
-                            ui.label(RichText::new(format!("From: {name}")).weak().small());
-                        }
                     });
                 });
             });

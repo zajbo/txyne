@@ -147,6 +147,120 @@ fn run(
     Ok(())
 }
 
+/// Longest piece of text sent to the model in one request. Keeps the prompt
+/// plus the translation well inside the context size (8192 tokens by default).
+pub const CHUNK_CHARS: usize = 3000;
+
+/// Translates `text` piece by piece and streams the result as one translation.
+/// Pieces are separated by a blank line; the final `Done` carries the totals.
+pub fn translate_chunks(
+    template: Request,
+    text: &str,
+    tx: Sender<LlmEvent>,
+    cancel: Arc<AtomicBool>,
+    wake: impl Fn() + Clone,
+) {
+    let mut tokens = 0u64;
+    let mut tps = 0.0;
+    for (k, chunk) in split_chunks(text, CHUNK_CHARS).into_iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if k > 0 {
+            let _ = tx.send(LlmEvent::Token("\n\n".into()));
+            wake();
+        }
+        let req = Request {
+            base_url: template.base_url.clone(),
+            api_key: template.api_key.clone(),
+            model: template.model.clone(),
+            system: template.system.clone(),
+            user: chunk,
+            temperature: template.temperature,
+        };
+        let (piece_tx, piece_rx) = std::sync::mpsc::channel();
+        stream(req, piece_tx, cancel.clone(), wake.clone());
+        for ev in piece_rx.try_iter() {
+            match ev {
+                LlmEvent::Done { tokens_per_sec, tokens: t } => {
+                    tps = tokens_per_sec;
+                    tokens += t;
+                }
+                LlmEvent::Error(e) => {
+                    let _ = tx.send(LlmEvent::Error(e));
+                    wake();
+                    return;
+                }
+                other => {
+                    let _ = tx.send(other);
+                }
+            }
+        }
+    }
+    let _ = tx.send(LlmEvent::Done { tokens_per_sec: tps, tokens });
+    wake();
+}
+
+/// Splits text into pieces of at most about `max` characters, cutting at line ends
+/// where possible and at spaces for very long lines. Blank pieces are dropped.
+pub fn split_chunks(text: &str, max: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_len = 0usize;
+    for line in text.split_inclusive('\n') {
+        let mut line = line.to_string();
+        while line.chars().count() > max {
+            let head: String = line.chars().take(max).collect();
+            let cut = head.rfind(' ').filter(|&p| p > 0).unwrap_or(head.len());
+            if !cur.trim().is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            cur_len = 0;
+            out.push(line[..cut].to_string());
+            line = line[cut..].trim_start().to_string();
+        }
+        let len = line.chars().count();
+        if cur_len + len > max && !cur.trim().is_empty() {
+            out.push(std::mem::take(&mut cur));
+            cur_len = 0;
+        }
+        cur.push_str(&line);
+        cur_len += len;
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out.retain(|c| !c.trim().is_empty());
+    out
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::split_chunks;
+
+    #[test]
+    fn short_text_is_one_piece() {
+        assert_eq!(split_chunks("Ahoj\nsvět", 100), vec!["Ahoj\nsvět".to_string()]);
+    }
+
+    #[test]
+    fn long_text_is_split_and_nothing_lost() {
+        let text: String = (0..200).map(|i| format!("Řádek číslo {i} s textem.\n")).collect();
+        let parts = split_chunks(&text, 300);
+        assert!(parts.len() > 5);
+        assert!(parts.iter().all(|p| p.chars().count() <= 300));
+        let joined: String = parts.concat();
+        assert_eq!(joined.replace(' ', "").replace('\n', ""), text.replace(' ', "").replace('\n', ""));
+    }
+
+    #[test]
+    fn very_long_line_is_cut_at_spaces() {
+        let text = "slovo ".repeat(100);
+        let parts = split_chunks(&text, 50);
+        assert!(parts.iter().all(|p| p.chars().count() <= 50));
+        assert!(parts.len() >= 10);
+    }
+}
 /// GET /models — list of model ids offered by the endpoint.
 pub fn list_models(base_url: &str, api_key: &str) -> anyhow::Result<Vec<String>> {
     let mut r = agent().get(join(base_url, "models"));
@@ -218,4 +332,76 @@ pub fn detect_language(
         .find(|w| allowed.contains(w))
         .map(String::from)
         .ok_or_else(|| anyhow::anyhow!("model answered '{}'", answer.trim()))
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc::channel;
+
+    /// Serves `n` chat completions on localhost; each answers with "T<k>" streamed as one token.
+    fn mock_server(n: usize) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for k in 0..n {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0u8; len];
+                reader.read_exact(&mut body).unwrap();
+                let body = format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"T{k}\"}}}}]}}\n\ndata: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+                );
+                sock.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn long_text_is_sent_in_pieces_and_joined() {
+        let text: String = (0..400).map(|i| format!("Odstavec {i} je tady, aby byl dlouhý.\n")).collect();
+        let pieces = split_chunks(&text, CHUNK_CHARS).len();
+        assert!(pieces >= 3);
+        let base = mock_server(pieces);
+        let template = Request {
+            base_url: base,
+            api_key: String::new(),
+            model: "m".into(),
+            system: "sys".into(),
+            user: String::new(),
+            temperature: 0.0,
+        };
+        let (tx, rx) = channel();
+        translate_chunks(template, &text, tx, Arc::new(AtomicBool::new(false)), || {});
+        let mut out = String::new();
+        let mut done = false;
+        for ev in rx.try_iter() {
+            match ev {
+                LlmEvent::Token(t) => out.push_str(&t),
+                LlmEvent::Done { .. } => done = true,
+                LlmEvent::Error(e) => panic!("error: {e}"),
+                _ => {}
+            }
+        }
+        let expected: Vec<String> = (0..pieces).map(|k| format!("T{k}")).collect();
+        assert_eq!(out, expected.join("\n\n"));
+        assert!(done);
+    }
 }
