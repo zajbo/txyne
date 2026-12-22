@@ -336,6 +336,7 @@ impl TxyneApp {
                     status: DocStatus::Reading,
                     text: String::new(),
                     output: String::new(),
+                    target: String::new(),
                 });
                 self.spawn_read(ctx, Some(id), path);
             }
@@ -377,6 +378,7 @@ impl TxyneApp {
             }
             None => {
                 self.queue[i].output = self.output.clone();
+                self.queue[i].target = self.last_pair.1.clone();
                 self.queue[i].status = DocStatus::Done;
             }
         }
@@ -880,7 +882,7 @@ impl TxyneApp {
                                 action = Some((i, QueueAction::Remove));
                             }
                             if d.status == DocStatus::Done {
-                                if ui.small_button("Save").clicked() {
+                                if ui.small_button("Save translation").clicked() {
                                     action = Some((i, QueueAction::Save));
                                 }
                                 if ui.small_button("Copy").clicked() {
@@ -935,8 +937,12 @@ impl TxyneApp {
                 ui.ctx().copy_text(text);
             }
             Some((i, QueueAction::Save)) => {
-                let (name, text) = (self.queue[i].name.clone(), self.queue[i].output.clone());
-                if let Err(e) = save_translation(&name, &text) {
+                let (name, text, target) = (
+                    self.queue[i].name.clone(),
+                    self.queue[i].output.clone(),
+                    self.queue[i].target.clone(),
+                );
+                if let Err(e) = save_translation(&name, &text, &target) {
                     self.error = Some(e);
                 }
             }
@@ -2207,6 +2213,8 @@ struct QueuedDoc {
     text: String,
     /// Translation result, once done.
     output: String,
+    /// Language code the result was translated into (for the file name).
+    target: String,
 }
 
 #[derive(Clone, PartialEq)]
@@ -2243,14 +2251,23 @@ fn queue_list_h(n: usize) -> f32 {
     n.clamp(1, 4) as f32 * 26.0
 }
 
+fn translated_file_name(stem: &str, target: &str) -> String {
+    if target.is_empty() {
+        format!("{stem}.translated.txt")
+    } else {
+        format!("{stem}.translated_{}.txt", target.to_uppercase())
+    }
+}
+
 /// Asks where to save a translation and writes it as a text file.
-fn save_translation(name: &str, text: &str) -> Result<(), String> {
+/// File name is `<name>.translated_<LANG>.txt`, e.g. `contract.translated_DE.txt`.
+fn save_translation(name: &str, text: &str, target: &str) -> Result<(), String> {
     let stem = std::path::Path::new(name)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "translation".into());
     let Some(path) = rfd::FileDialog::new()
-        .set_file_name(format!("{stem}-translated.txt"))
+        .set_file_name(translated_file_name(&stem, target))
         .add_filter("Text", &["txt"])
         .save_file()
     else {
