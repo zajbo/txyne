@@ -4,7 +4,8 @@
 
 # Txyne
 
-### InterGalactic Multi-Purpose-Entity Know-It-All. (Just like your tchyne)
+### InterGalactic Multi-Purpose-Entity Know-It-All.
+### It knows it all → like your Tchyne
 
 **A tiny helper that runs on your own computer. Today it translates and turns speech into text.**
 Select text anywhere, press **Ctrl+Alt+T**, read the translation. Nothing is sent to the cloud.
@@ -35,15 +36,15 @@ It translates text with an AI model that lives **on your PC**, so your texts sta
 1. Open the [**Releases page**](https://github.com/zajbo/txyne/releases/latest) and download **`txyne.exe`**.
 2. Put it in any folder (for example `Documents\Txyne`) and double-click it.
    Windows may show a blue warning *"Windows protected your PC"* because the file is not digitally signed yet. Click **More info → Run anyway**.
-3. In the app open the **Settings** tab → **Install engine**. Wait until it says *installed* (about 30 MB).
-4. Open the **Models** tab → **Test this computer**. After a moment Txyne shows up to three models that suit your computer. Click **Download** next to one of them and wait (small models take minutes, big ones longer).
-   Want a specific model? Paste its full Hugging Face name, e.g. `tencent/Hy-MT3-7B-GGUF`, into **Download any model from Hugging Face** (add `:Q8_0` to pick a quantization).
-   The box is preset to **`tencent/Hy-MT3-7B-GGUF:Q4_K_M`**, so one click on **Download** is enough. The larger **`tencent/Hy-MT3-30B-A3B-GGUF:Q4_K_M`** (about 19.5 GB, needs more RAM and is slower) is recommended for better quality; the hint under the box fills it in.
-   **Models folder:** the **Folder** field shows where `.gguf` files are stored. Use **Select Folder** to share one folder with other apps (for example LM Studio) and avoid downloading the same model twice. Empty = the default `%LOCALAPPDATA%\Txyne\models`.
-   **Context size** (Settings → Local model): the slider goes up to the context length the selected model was trained for, read from the model file. The number next to it accepts any value, so you can type a larger one; memory use grows with the context.
+3. **Only if you want to run a local model on your PC:** open the **Settings** tab → **Install engine** and wait until it says *installed* (about 30 MB).
+4. **Download a model** (only for the local engine), in the **Models** tab:
+   * Click **Test this computer** and pick one of the suggested models, then click **Download**.
+   * Or paste a Hugging Face name into **Download any model from Hugging Face**. The box is preset to `tencent/Hy-MT3-7B-GGUF:Q4_K_M`, so one click on **Download** is enough.
+   * Bigger is better but slower: `tencent/Hy-MT3-30B-A3B-GGUF:Q4_K_M` (about 19.5 GB, needs more RAM).
+   * **Folder:** use **Select Folder** to share one models folder with other apps (for example LM Studio).
 5. Go back to **Translate**, type something and press **Ctrl+Enter**. Done! 🎉
 
-> Already have **Ollama** or **LM Studio**? In *Settings* choose *API endpoint* and paste its address. You can skip steps 3 and 4.
+> Already have **Ollama** or **LM Studio**? In *Settings* choose *API endpoint* and paste its address. Then steps 3 and 4 are not needed.
 
 ## Everyday use
 
@@ -78,26 +79,11 @@ The other libraries are built into the program and update together with it.
 
 ## Voice models (speech to text)
 
-Txyne turns speech into text with a model you can choose in **Settings → Voice input → Voice model**. The default (Parakeet v3) works for Czech and 24 other European languages, you do not have to change anything.
+Txyne turns speech into text. The default model (Parakeet v3) works for Czech and 24 other European languages, so you usually do not need to change anything. You can pick another one in **Settings → Voice input → Voice model**.
 
-**Important:** type the model name **including the ending `@onnx-asr-v0.13`**. Without it Txyne downloads a newer version of the model that it cannot read yet, and nothing gets recognised.
+**Important:** always type the model name **with the ending `@onnx-asr-v0.13`**, for example `istupakov/parakeet-tdt-0.6b-v3-onnx@onnx-asr-v0.13`. Without it nothing gets recognised.
 
-Models that work (copy the whole line):
-
-| Model | Languages |
-|---|---|
-| `istupakov/parakeet-tdt-0.6b-v3-onnx@onnx-asr-v0.13` (default) | Czech, Slovak, English, German, Polish + 20 more European, fast |
-| `istupakov/canary-1b-v2-onnx@onnx-asr-v0.13` | the same 25 European languages, bigger and slower (still being tested) |
-| `istupakov/parakeet-tdt-0.6b-v2-onnx@onnx-asr-v0.13` | English only, very fast |
-| `istupakov/canary-1b-flash-onnx@onnx-asr-v0.13` | English, German, Spanish, French |
-| `istupakov/canary-180m-flash-onnx@onnx-asr-v0.13` | English, German, Spanish, French, small |
-
-**How to find other models on Hugging Face**
-
-1. Open [huggingface.co/istupakov](https://huggingface.co/istupakov?search_models=onnx) (the author who exports these models in the format Txyne understands).
-2. Only names with **canary** or **parakeet-tdt** work. Whisper, GigaAM, parakeet-ctc and anything ending in **GGUF** (what Handy uses) do not.
-3. Open the model, click **Files and versions** and switch the branch menu from *main* to **onnx-asr-v0.13**. If that version exists and you see `encoder-model…onnx`, `decoder-model…onnx` or `decoder_joint-model…onnx` and `vocab.txt`, the model will work.
-4. Paste it into Txyne as `author/model-name@onnx-asr-v0.13`, click **Apply**, then **Download**.
+Only models from [huggingface.co/istupakov](https://huggingface.co/istupakov?search_models=onnx) with the name **canary** or **parakeet-tdt** work. Whisper and GGUF models do not.
 
 ## Your data
 
