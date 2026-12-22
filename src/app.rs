@@ -77,8 +77,17 @@ pub struct TxyneApp {
     last_pair: (String, String),
     error: Option<String>,
     focus_input: bool,
-    /// Background read of a dropped document into the input field.
-    doc_load: Check,
+    /// True while a single dropped document is being read into the input field.
+    reading_single: bool,
+    /// Documents dropped together (two or more), translated one by one.
+    queue: Vec<QueuedDoc>,
+    next_doc_id: u64,
+    /// Index in `queue` of the document being translated now.
+    translating: Option<usize>,
+    /// "Translate all" is running: start the next pending document when one finishes.
+    queue_auto: bool,
+    doc_tx: Sender<DocRead>,
+    doc_rx: Receiver<DocRead>,
     /// File name of the document currently shown in the input field.
     doc_name: Option<String>,
 
@@ -126,6 +135,7 @@ impl TxyneApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let ctx = cc.egui_ctx.clone();
         setup_style(&ctx);
+        let (doc_tx, doc_rx) = channel();
 
         #[cfg(windows)]
         {
@@ -206,7 +216,13 @@ impl TxyneApp {
             last_pair: (String::new(), String::new()),
             error: None,
             focus_input: true,
-            doc_load: Check::default(),
+            reading_single: false,
+            queue: Vec::new(),
+            next_doc_id: 1,
+            translating: None,
+            queue_auto: false,
+            doc_tx,
+            doc_rx,
             doc_name: None,
             engine: Engine::new(),
             sys: sysinfo::System::new().ok(),
@@ -301,16 +317,75 @@ impl TxyneApp {
         lang::smart_target(&src, &self.cfg.primary_lang, &self.cfg.secondary_lang)
     }
 
-    /// Reads a dropped document in the background; the text then replaces the input field.
-    fn start_document(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+    /// Files dropped on the window. One file goes into the input field; several go into the queue.
+    fn start_documents(&mut self, ctx: &egui::Context, paths: Vec<std::path::PathBuf>) {
         self.tab = Tab::Translate;
-        self.error = None;
-        self.doc_name = Some(name);
-        self.doc_load.start(ctx, move || crate::docs::read_text(&path));
+        if paths.len() == 1 {
+            let path = paths.into_iter().next().unwrap_or_default();
+            self.error = None;
+            self.doc_name = Some(file_name(&path));
+            self.reading_single = true;
+            self.spawn_read(ctx, None, path);
+        } else {
+            for path in paths {
+                let id = self.next_doc_id;
+                self.next_doc_id += 1;
+                self.queue.push(QueuedDoc {
+                    id,
+                    name: file_name(&path),
+                    status: DocStatus::Reading,
+                    text: String::new(),
+                    output: String::new(),
+                });
+                self.spawn_read(ctx, Some(id), path);
+            }
+        }
+    }
+
+    fn spawn_read(&self, ctx: &egui::Context, id: Option<u64>, path: std::path::PathBuf) {
+        let tx = self.doc_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = crate::docs::read_text(&path).map_err(|e| e.to_string());
+            let _ = tx.send(DocRead { id, result });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Translates queue item `i` by handing its text to the normal translation pipeline.
+    fn start_queue_item(&mut self, i: usize) {
+        if self.busy || i >= self.queue.len() {
+            return;
+        }
+        self.input = self.queue[i].text.clone();
+        self.queue[i].status = DocStatus::Translating;
+        self.translating = Some(i);
+        self.start_translation();
+        if !self.busy {
+            self.translating = None;
+            self.queue[i].status = DocStatus::TranslateFailed("Nothing to translate".into());
+        }
+    }
+
+    /// Called when one translation ends: stores the result on its queue item and goes on if "Translate all" runs.
+    fn finish_queue_item(&mut self) {
+        let Some(i) = self.translating.take() else { return };
+        match self.error.clone() {
+            Some(e) => {
+                self.queue[i].status = DocStatus::TranslateFailed(e);
+                self.queue_auto = false;
+            }
+            None => {
+                self.queue[i].output = self.output.clone();
+                self.queue[i].status = DocStatus::Done;
+            }
+        }
+        if self.queue_auto {
+            match self.queue.iter().position(|d| d.is_pending()) {
+                Some(next) => self.start_queue_item(next),
+                None => self.queue_auto = false,
+            }
+        }
     }
 
     fn start_translation(&mut self) {
@@ -429,6 +504,7 @@ impl TxyneApp {
             self.busy = false;
             self.llm_rx = None;
             self.phase.clear();
+            self.finish_queue_item();
         } else if self.busy && matches!(self.engine.state(), EngineState::Loading(_)) {
             self.phase = "Loading model into RAM…".into();
         }
@@ -527,18 +603,33 @@ impl TxyneApp {
     }
 
     fn poll_misc(&mut self) {
-        self.doc_load.poll();
-        if let Some(r) = self.doc_load.res.take() {
-            match r {
-                Ok(text) => {
-                    self.input = text;
-                    self.output.clear();
-                    self.error = None;
-                    self.focus_input = true;
+        while let Ok(msg) = self.doc_rx.try_recv() {
+            match msg.id {
+                None => {
+                    self.reading_single = false;
+                    match msg.result {
+                        Ok(text) => {
+                            self.input = text;
+                            self.output.clear();
+                            self.error = None;
+                            self.focus_input = true;
+                        }
+                        Err(e) => {
+                            self.doc_name = None;
+                            self.error = Some(e);
+                        }
+                    }
                 }
-                Err(e) => {
-                    self.doc_name = None;
-                    self.error = Some(e);
+                Some(id) => {
+                    if let Some(d) = self.queue.iter_mut().find(|d| d.id == id) {
+                        match msg.result {
+                            Ok(text) => {
+                                d.text = text;
+                                d.status = DocStatus::Ready;
+                            }
+                            Err(e) => d.status = DocStatus::ReadFailed(e),
+                        }
+                    }
                 }
             }
         }
@@ -674,7 +765,8 @@ impl TxyneApp {
         ui.add_space(6.0);
 
         let avail = ui.available_size();
-        let pane_h = (avail.y - 70.0).max(120.0);
+        let queue_h = if self.queue.is_empty() { 0.0 } else { 36.0 + queue_list_h(self.queue.len()) };
+        let pane_h = (avail.y - 70.0 - queue_h).max(120.0);
         let pane_w = (avail.x - 12.0) / 2.0;
         ui.horizontal_top(|ui| {
             // ---- left: input
@@ -702,6 +794,9 @@ impl TxyneApp {
                     )
                     .wrap(),
                 );
+                if !self.queue.is_empty() {
+                    self.ui_queue(ui);
+                }
                 ui.horizontal(|ui| {
                     self.ui_mic(ui);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -711,7 +806,7 @@ impl TxyneApp {
                             self.doc_name = None;
                         }
                         ui.label(RichText::new(format!("{} chars", self.input.chars().count())).weak().small());
-                        if self.doc_load.busy() {
+                        if self.reading_single {
                             ui.spinner();
                             ui.label(RichText::new("Reading file…").weak().small());
                         } else if let Some(name) = &self.doc_name {
@@ -746,6 +841,101 @@ impl TxyneApp {
                 });
             });
         });
+    }
+
+    /// List of dropped documents: each one translated separately, with its own Copy and Save.
+    fn ui_queue(&mut self, ui: &mut egui::Ui) {
+        let mut action: Option<(usize, QueueAction)> = None;
+        let mut translate_all = false;
+        let mut clear = false;
+        let n = self.queue.len();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("Files: {n}")).strong().small());
+            let pending = self.queue.iter().any(|d| d.is_pending());
+            if ui.add_enabled(!self.busy && pending, egui::Button::new("▶ Translate all").small()).clicked() {
+                translate_all = true;
+            }
+            if ui.add_enabled(!self.busy, egui::Button::new("Clear list").small()).clicked() {
+                clear = true;
+            }
+        });
+        egui::ScrollArea::vertical()
+            .id_salt("queue")
+            .max_height(queue_list_h(n))
+            .show(ui, |ui| {
+                for (i, d) in self.queue.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Label::new(RichText::new(&d.name).small()).truncate());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add_enabled(!self.busy, egui::Button::new("Remove").small()).on_hover_text("Remove from list").clicked() {
+                                action = Some((i, QueueAction::Remove));
+                            }
+                            if d.status == DocStatus::Done {
+                                if ui.small_button("Save").clicked() {
+                                    action = Some((i, QueueAction::Save));
+                                }
+                                if ui.small_button("Copy").clicked() {
+                                    action = Some((i, QueueAction::Copy));
+                                }
+                            }
+                            if d.can_translate() && !self.busy && ui.small_button("Translate").clicked() {
+                                action = Some((i, QueueAction::Translate));
+                            }
+                            match &d.status {
+                                DocStatus::Reading => {
+                                    ui.label(RichText::new("Reading…").weak().small());
+                                    ui.spinner();
+                                }
+                                DocStatus::ReadFailed(e) | DocStatus::TranslateFailed(e) => {
+                                    err_label(ui, format!("⚠ {e}"));
+                                }
+                                DocStatus::Ready => {
+                                    ui.label(RichText::new("Ready").weak().small());
+                                }
+                                DocStatus::Translating => {
+                                    ui.label(RichText::new("Translating…").weak().small());
+                                    ui.spinner();
+                                }
+                                DocStatus::Done => {
+                                    ui.label(RichText::new("Done").weak().small());
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+        ui.add_space(4.0);
+
+        if clear {
+            self.queue.clear();
+            self.queue_auto = false;
+        }
+        if translate_all {
+            self.queue_auto = true;
+            if let Some(next) = self.queue.iter().position(|d| d.is_pending()) {
+                self.start_queue_item(next);
+            }
+        }
+        match action {
+            Some((i, QueueAction::Translate)) => {
+                self.queue_auto = false;
+                self.start_queue_item(i);
+            }
+            Some((i, QueueAction::Copy)) => {
+                let text = self.queue[i].output.clone();
+                ui.ctx().copy_text(text);
+            }
+            Some((i, QueueAction::Save)) => {
+                let (name, text) = (self.queue[i].name.clone(), self.queue[i].output.clone());
+                if let Err(e) = save_translation(&name, &text) {
+                    self.error = Some(e);
+                }
+            }
+            Some((i, QueueAction::Remove)) => {
+                self.queue.remove(i);
+            }
+            None => {}
+        }
     }
 
     fn ui_mic(&mut self, ui: &mut egui::Ui) {
@@ -1875,15 +2065,19 @@ impl eframe::App for TxyneApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        // Files dropped on the window are read into the input field.
-        let dropped: Option<std::path::PathBuf> = ctx.input(|i| {
-            i.raw.dropped_files.iter().find_map(|f| {
-                let p = f.path();
-                (!p.as_os_str().is_empty()).then(|| p.to_path_buf())
-            })
+        // Files dropped on the window: one goes into the input field, several go into the queue.
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| {
+                    let p = f.path();
+                    (!p.as_os_str().is_empty()).then(|| p.to_path_buf())
+                })
+                .collect()
         });
-        if let Some(path) = dropped {
-            self.start_document(&ctx, path);
+        if !dropped.is_empty() {
+            self.start_documents(&ctx, dropped);
         }
         // While a file is held over the window, show where it goes.
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
@@ -1991,6 +2185,77 @@ fn field_menu(r: &egui::Response, value: &mut String) -> bool {
         }
     });
     changed
+}
+
+/// A document in the queue, from drop to translated output.
+struct QueuedDoc {
+    id: u64,
+    name: String,
+    status: DocStatus,
+    /// Text read from the file.
+    text: String,
+    /// Translation result, once done.
+    output: String,
+}
+
+#[derive(Clone, PartialEq)]
+enum DocStatus {
+    Reading,
+    ReadFailed(String),
+    Ready,
+    Translating,
+    Done,
+    TranslateFailed(String),
+}
+
+impl QueuedDoc {
+    /// Waiting to be translated by "Translate all".
+    fn is_pending(&self) -> bool {
+        matches!(self.status, DocStatus::Ready | DocStatus::TranslateFailed(_))
+    }
+    /// Can be translated with its own button right now.
+    fn can_translate(&self) -> bool {
+        matches!(self.status, DocStatus::Ready | DocStatus::TranslateFailed(_) | DocStatus::Done)
+    }
+}
+
+/// What a row of the document queue was asked to do.
+enum QueueAction {
+    Translate,
+    Copy,
+    Save,
+    Remove,
+}
+
+/// Height of the queue list: up to four rows, then it scrolls.
+fn queue_list_h(n: usize) -> f32 {
+    n.clamp(1, 4) as f32 * 26.0
+}
+
+/// Asks where to save a translation and writes it as a text file.
+fn save_translation(name: &str, text: &str) -> Result<(), String> {
+    let stem = std::path::Path::new(name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "translation".into());
+    let Some(path) = rfd::FileDialog::new()
+        .set_file_name(format!("{stem}-translated.txt"))
+        .add_filter("Text", &["txt"])
+        .save_file()
+    else {
+        return Ok(());
+    };
+    std::fs::write(&path, text).map_err(|e| format!("Cannot save {}: {e}", path.display()))
+}
+
+/// Result of reading a dropped file. `id` is None for a single file that goes into the input field.
+struct DocRead {
+    id: Option<u64>,
+    result: Result<String, String>,
+}
+
+fn file_name(path: &std::path::Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 /// A background "is there something newer?" lookup.
