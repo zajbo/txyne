@@ -768,7 +768,9 @@ impl TxyneApp {
 
         let avail = ui.available_size();
         let queue_h = if self.queue.is_empty() { 0.0 } else { 36.0 + queue_list_h(self.queue.len()) };
-        let pane_h = (avail.y - 70.0 - queue_h).max(120.0);
+        // The controls row under the input is hidden while the queue is shown.
+        let bottom = if self.queue.is_empty() { 70.0 } else { 40.0 };
+        let pane_h = (avail.y - bottom - queue_h).max(120.0);
         let pane_w = (avail.x - 12.0) / 2.0;
         ui.horizontal_top(|ui| {
             // ---- left: input
@@ -807,17 +809,20 @@ impl TxyneApp {
                 } else if let Some(name) = &self.doc_name {
                     ui.add(egui::Label::new(RichText::new(format!("From: {name}")).weak().small()).truncate());
                 }
-                ui.horizontal(|ui| {
-                    self.ui_mic(ui);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Clear").clicked() {
-                            self.input.clear();
-                            self.output.clear();
-                            self.doc_name = None;
-                        }
-                        ui.label(RichText::new(format!("{} chars", self.input.chars().count())).weak().small());
+                // With a queue on screen, the controls row comes back once the list is cleared.
+                if self.queue.is_empty() {
+                    ui.horizontal(|ui| {
+                        self.ui_mic(ui);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Clear").clicked() {
+                                self.input.clear();
+                                self.output.clear();
+                                self.doc_name = None;
+                            }
+                            ui.label(RichText::new(format!("{} chars", self.input.chars().count())).weak().small());
+                        });
                     });
-                });
+                }
             });
             // ---- right: output
             ui.vertical(|ui| {
@@ -1964,22 +1969,22 @@ impl TxyneApp {
                     if matches!(self.engine.state(), EngineState::Loading(_)) {
                         ui.spinner();
                     } else {
-                        ui.label(RichText::new("•").color(dot).size(22.0));
+                        ui.label(RichText::new("•").color(dot).size(14.0));
                     }
                     let model = if self.cfg.local_model.is_empty() { "no model" } else { self.cfg.local_model.as_str() };
                     if matches!(self.engine.state(), EngineState::Loading(_)) {
-                        ui.label(RichText::new(format!("Loading {model} into RAM…")).color(Color32::from_rgb(230, 180, 60)).strong());
+                        ui.label(RichText::new(format!("Loading {model} into RAM…")).color(Color32::from_rgb(230, 180, 60)).small().strong());
                     } else {
-                        ui.label(format!("llama.cpp {} · {model} · {st}", self.cfg.engine_variant.label()));
+                        ui.label(RichText::new(format!("llama.cpp {} · {model} · {st}", self.cfg.engine_variant.label())).small());
                     }
                     if let EngineState::Error(e) = self.engine.state() {
                         ui.label(RichText::new("⚠").color(Color32::LIGHT_RED)).on_hover_text(e);
                     }
                 }
                 Backend::Api => {
-                    ui.label(RichText::new("•").color(Color32::from_rgb(90, 160, 240)).size(22.0));
+                    ui.label(RichText::new("•").color(Color32::from_rgb(90, 160, 240)).size(14.0));
                     let model = if self.cfg.api_model.is_empty() { "(default)" } else { self.cfg.api_model.as_str() };
-                    ui.label(format!("API {} · {model}", self.cfg.api_url));
+                    ui.label(RichText::new(format!("API {} · {model}", self.cfg.api_url)).small());
                 }
             }
             if self.transcriber.is_loading() {
