@@ -84,6 +84,8 @@ pub struct TxyneApp {
     next_doc_id: u64,
     /// Index in `queue` of the document being translated now.
     translating: Option<usize>,
+    /// Queue item shown in the input and output panes (clicked by its file name).
+    selected: Option<usize>,
     /// "Translate all" is running: start the next pending document when one finishes.
     queue_auto: bool,
     doc_tx: Sender<DocRead>,
@@ -220,6 +222,7 @@ impl TxyneApp {
             queue: Vec::new(),
             next_doc_id: 1,
             translating: None,
+            selected: None,
             queue_auto: false,
             doc_tx,
             doc_rx,
@@ -353,6 +356,19 @@ impl TxyneApp {
         });
     }
 
+    /// Shows a queue item: its text in the input pane and its translation (if any) in the output pane.
+    fn select_queue_item(&mut self, i: usize) {
+        if self.busy || i >= self.queue.len() {
+            return;
+        }
+        let d = &self.queue[i];
+        self.input = d.text.clone();
+        self.output = d.output.clone();
+        self.doc_name = Some(d.name.clone());
+        self.error = None;
+        self.selected = Some(i);
+    }
+
     /// Translates queue item `i` by handing its text to the normal translation pipeline.
     fn start_queue_item(&mut self, i: usize) {
         if self.busy || i >= self.queue.len() {
@@ -361,6 +377,7 @@ impl TxyneApp {
         self.input = self.queue[i].text.clone();
         self.queue[i].status = DocStatus::Translating;
         self.translating = Some(i);
+        self.selected = Some(i);
         self.start_translation();
         if !self.busy {
             self.translating = None;
@@ -876,7 +893,14 @@ impl TxyneApp {
             .show(ui, |ui| {
                 for (i, d) in self.queue.iter().enumerate() {
                     ui.horizontal(|ui| {
-                        ui.add(egui::Label::new(RichText::new(&d.name).small()).truncate());
+                        let selected = self.selected == Some(i);
+                        if ui
+                            .add(egui::Button::selectable(selected, RichText::new(&d.name).small()).truncate())
+                            .on_hover_text("Show this file in the panes")
+                            .clicked()
+                        {
+                            action = Some((i, QueueAction::Select));
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add_enabled(!self.busy, egui::Button::new("Remove").small()).on_hover_text("Remove from list").clicked() {
                                 action = Some((i, QueueAction::Remove));
@@ -946,8 +970,14 @@ impl TxyneApp {
                     self.error = Some(e);
                 }
             }
+            Some((i, QueueAction::Select)) => self.select_queue_item(i),
             Some((i, QueueAction::Remove)) => {
                 self.queue.remove(i);
+                match self.selected {
+                    Some(sel) if sel == i => self.selected = None,
+                    Some(sel) if sel > i => self.selected = Some(sel - 1),
+                    _ => {}
+                }
             }
             None => {}
         }
@@ -2244,11 +2274,12 @@ enum QueueAction {
     Copy,
     Save,
     Remove,
+    Select,
 }
 
 /// Height of the queue list: up to four rows, then it scrolls.
 fn queue_list_h(n: usize) -> f32 {
-    n.clamp(1, 4) as f32 * 26.0
+    n.clamp(1, 4) as f32 * 30.0
 }
 
 fn translated_file_name(stem: &str, target: &str) -> String {
