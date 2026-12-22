@@ -4,7 +4,7 @@
 
 # Txyne
 
-### InterGalactic Multi-Purpose-Entity Know-It-All.
+### InterGalactic Multi-Purpose-Entity
 ### It knows it all → like your Tchyne
 
 **A tiny helper that runs on your own computer. Today it translates and turns speech into text.**
@@ -23,13 +23,13 @@ Select text anywhere, press **Ctrl+Alt+T**, read the translation. Nothing is sen
 Txyne is one small file (`txyne.exe`, about 8 MB). No installer, no Python, no Java, no Node.
 It translates text with an AI model that lives **on your PC**, so your texts stay private and it works offline.
 
-* ✍️ **Type, paste or speak** – click the microphone, talk, click again and your words appear as text (Czech, Slovak, English, German and more).
-* 🔎 **It knows the language** – tick *Auto-detect* and Txyne works out what you wrote. Czech text goes to English, everything else goes to Czech (you choose the pair).
-* ⌨️ **One shortcut** – select text in any program, press `Ctrl+Alt+T`, the translation pops up.
-* 🔔 **A notification** tells you when a long translation is ready.
-* 🧠 **It helps you pick a model** – it measures your computer and suggests the best free translation models.
-* 📊 **Status bar** – which model is used, speed (tokens per second), free memory, time of the last translation.
-* ⬆ **Updates per component** in *About*: the program, the llama.cpp engine and the speech model each have their own button.
+* **Type, paste or speak** – click the microphone, talk, click again and your words appear as text (Czech, Slovak, English, German and more).
+* **It knows the language** – tick *Auto-detect* and Txyne works out what you wrote. Czech text goes to English, everything else goes to Czech (you choose the pair).
+* **One shortcut** – select text in any program, press `Ctrl+Alt+T`, the translation pops up.
+* **A notification** tells you when a long translation is ready.
+* **It helps you pick a model** – it measures your computer and suggests the best free translation models.
+* **Status bar** – which model is used, speed (tokens per second), free memory, time of the last translation.
+* **Updates per component** in *About*: the program, the llama.cpp engine and the speech model each have their own button.
 
 ## Install (3 minutes, no technical skills needed)
 
