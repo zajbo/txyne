@@ -335,6 +335,7 @@ impl TxyneApp {
                 self.next_doc_id += 1;
                 self.queue.push(QueuedDoc {
                     id,
+                    source: path.clone(),
                     name: file_name(&path),
                     status: DocStatus::Reading,
                     text: String::new(),
@@ -876,6 +877,7 @@ impl TxyneApp {
         let mut action: Option<(usize, QueueAction)> = None;
         let mut translate_all = false;
         let mut clear = false;
+        let mut save_all = false;
         let n = self.queue.len();
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("Files: {n}")).strong().small());
@@ -883,10 +885,18 @@ impl TxyneApp {
             if ui.add_enabled(!self.busy && pending, egui::Button::new("▶ Translate all").small()).clicked() {
                 translate_all = true;
             }
+            // Shown once every translation has finished.
+            let any_done = self.queue.iter().any(|d| d.status == DocStatus::Done);
+            if !self.busy && any_done && ui.button(RichText::new("Save All").small()).on_hover_text("Save every finished translation into one folder").clicked() {
+                save_all = true;
+            }
             if ui.add_enabled(!self.busy, egui::Button::new("Clear list").small()).clicked() {
                 clear = true;
             }
         });
+        if save_all {
+            self.save_all_translations();
+        }
         egui::ScrollArea::vertical()
             .id_salt("queue")
             .max_height(queue_list_h(n))
@@ -961,12 +971,12 @@ impl TxyneApp {
                 ui.ctx().copy_text(text);
             }
             Some((i, QueueAction::Save)) => {
-                let (name, text, target) = (
-                    self.queue[i].name.clone(),
+                let (source, text, target) = (
+                    self.queue[i].source.clone(),
                     self.queue[i].output.clone(),
                     self.queue[i].target.clone(),
                 );
-                if let Err(e) = save_translation(&name, &text, &target) {
+                if let Err(e) = save_translation(&source, &text, &target) {
                     self.error = Some(e);
                 }
             }
@@ -2237,6 +2247,8 @@ fn field_menu(r: &egui::Response, value: &mut String) -> bool {
 /// A document in the queue, from drop to translated output.
 struct QueuedDoc {
     id: u64,
+    /// Where the document was read from; Save starts in this folder.
+    source: std::path::PathBuf,
     name: String,
     status: DocStatus,
     /// Text read from the file.
@@ -2291,20 +2303,53 @@ fn translated_file_name(stem: &str, target: &str) -> String {
 }
 
 /// Asks where to save a translation and writes it as a text file.
-/// File name is `<name>.translated_<LANG>.txt`, e.g. `contract.translated_DE.txt`.
-fn save_translation(name: &str, text: &str, target: &str) -> Result<(), String> {
-    let stem = std::path::Path::new(name)
+/// Save one translation. The dialog starts in the folder the source document came from.
+/// The file name is `<name>.translated_<LANG>.txt`, e.g. `contract.translated_DE.txt`.
+fn save_translation(source: &std::path::Path, text: &str, target: &str) -> Result<(), String> {
+    let stem = source
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "translation".into());
-    let Some(path) = rfd::FileDialog::new()
+    let mut dialog = rfd::FileDialog::new()
         .set_file_name(translated_file_name(&stem, target))
-        .add_filter("Text", &["txt"])
-        .save_file()
-    else {
+        .add_filter("Text", &["txt"]);
+    if let Some(dir) = source.parent().filter(|d| d.is_dir()) {
+        dialog = dialog.set_directory(dir);
+    }
+    let Some(path) = dialog.save_file() else {
         return Ok(());
     };
     std::fs::write(&path, text).map_err(|e| format!("Cannot save {}: {e}", path.display()))
+}
+
+impl TxyneApp {
+    /// Save All: asks for one folder and writes every finished translation there.
+    fn save_all_translations(&mut self) {
+        let done: Vec<(std::path::PathBuf, String, String)> = self
+            .queue
+            .iter()
+            .filter(|d| d.status == DocStatus::Done)
+            .map(|d| (d.source.clone(), d.output.clone(), d.target.clone()))
+            .collect();
+        let Some((first, _, _)) = done.first() else { return };
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(dir) = first.parent().filter(|d| d.is_dir()) {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(dir) = dialog.pick_folder() else { return };
+        let mut failed = Vec::new();
+        for (source, text, target) in &done {
+            let stem = source
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "translation".into());
+            let path = dir.join(translated_file_name(&stem, target));
+            if std::fs::write(&path, text).is_err() {
+                failed.push(path.display().to_string());
+            }
+        }
+        self.error = (!failed.is_empty()).then(|| format!("Cannot save: {}", failed.join(", ")));
+    }
 }
 
 /// Result of reading a dropped file. `id` is None for a single file that goes into the input field.
