@@ -490,6 +490,11 @@ impl TxyneApp {
         self.update_detection();
         // Quick local guess – used as fallback if the model cannot tell.
         let hint = self.detected.as_ref().map(|d| d.code.to_string()).unwrap_or_default();
+        let local_sure = self
+            .detected
+            .as_ref()
+            .filter(|d| d.confidence >= 0.9)
+            .map(|d| d.code.to_string());
         let fixed_src = (!self.cfg.auto_detect).then(|| self.cfg.source_lang.clone());
         let fixed_tgt = (self.tgt_choice != "auto").then(|| self.tgt_choice.clone());
 
@@ -529,10 +534,16 @@ impl TxyneApp {
                 None => {
                     let all = lang::all();
                     let codes: Vec<&str> = all.iter().map(|l| l.0.as_str()).collect();
-                    // A sample is enough to name the language and keeps long documents within the model's context.
-                    let sample: String = text.chars().take(1500).collect();
-                    let s = llm::detect_language(&base, &key, &model, &sample, &codes)
-                        .unwrap_or_else(|_| hint.clone());
+                    // A confident local guess (whatlang over the whole text) is decided without the model.
+                    // Otherwise the model answers, and the local guess is the fallback.
+                    let s = match &local_sure {
+                        Some(code) => code.clone(),
+                        None => {
+                            let sample: String = text.chars().take(1500).collect();
+                            llm::detect_language(&base, &key, &model, &sample, &codes)
+                                .unwrap_or_else(|_| hint.clone())
+                        }
+                    };
                     let _ = tx.send(LlmEvent::Detected(s.clone()));
                     ctx.request_repaint();
                     s

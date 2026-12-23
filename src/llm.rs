@@ -313,14 +313,21 @@ pub fn detect_language(
     }
     let v: serde_json::Value = resp.body_mut().read_json()?;
     let answer = v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_lowercase();
-    // Strip possible <think> blocks, then find the first allowed code.
+    // A reasoning block that was cut off before its end holds no answer.
+    if answer.contains("<think>") && !answer.contains("</think>") {
+        anyhow::bail!("model did not finish its answer");
+    }
     let answer = match answer.rfind("</think>") {
         Some(i) => answer[i + 8..].to_string(),
         None => answer,
     };
+    // The answer must start with the code. A longer reply that merely contains a two-letter
+    // word (such as "is" or "it") must not be read as a language.
     answer
+        .trim()
         .split(|c: char| !c.is_ascii_alphabetic())
-        .find(|w| allowed.contains(w))
+        .find(|w| !w.is_empty())
+        .filter(|w| allowed.contains(w))
         .map(String::from)
         .ok_or_else(|| anyhow::anyhow!("model answered '{}'", answer.trim()))
 }

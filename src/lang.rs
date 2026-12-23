@@ -194,7 +194,13 @@ pub fn smart_target(detected: &str, primary: &str, secondary: &str) -> String {
     let is_primary = detected == primary
         || (primary == "cs" && detected == "sk")
         || (primary == "sk" && detected == "cs");
-    if is_primary { secondary.to_string() } else { primary.to_string() }
+    let target = if is_primary { secondary } else { primary };
+    // Never translate into the language the text is already in: use the other one of the pair.
+    if target == detected {
+        if primary != detected { primary.to_string() } else { secondary.to_string() }
+    } else {
+        target.to_string()
+    }
 }
 
 #[cfg(test)]
@@ -208,6 +214,8 @@ mod tests {
         assert_eq!(detect("Ich möchte heute Abend ins Kino gehen.").unwrap().code, "de");
         assert_eq!(smart_target("sk", "cs", "en"), "en");
         assert_eq!(smart_target("de", "cs", "en"), "cs");
+        assert_eq!(smart_target("en", "cs", "en"), "cs");
+        assert_eq!(smart_target("cs", "cs", "cs"), "cs");
     }
 
     #[test]
@@ -216,5 +224,16 @@ mod tests {
             parse_extra("sw Swahili, eu=Basque\n gd  Scottish Gaelic ; bad"),
             vec![("sw".into(), "Swahili".into()), ("eu".into(), "Basque".into()), ("gd".into(), "Scottish Gaelic".into())]
         );
+    }
+}
+
+#[cfg(test)]
+mod markdown_tests {
+    use super::*;
+    #[test]
+    fn english_markdown_is_english() {
+        let t = "# Documentation Index — `3_argo-applications` (ArgoCD GitOps)\n\n> Welcome. This folder is the single source of truth for how this\n> repository deploys\n> hundreds of Kubernetes workloads across many tenants and\n> environments through **ArgoCD**.\n\n---\n";
+        let d = detect(t).unwrap();
+        assert_eq!(d.code, "en");
     }
 }
