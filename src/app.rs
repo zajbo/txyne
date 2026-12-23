@@ -981,9 +981,9 @@ impl TxyneApp {
                 });
             });
         });
-        // The file list sits under both panes, so long names get room: 1.8 columns, never past the window.
+        // The file list sits under both panes, so long names get room: 1.4 columns, never past the window.
         if !self.queue.is_empty() {
-            let width = (pane_w * 1.8).min(ui.available_width());
+            let width = (pane_w * 1.4).min(ui.available_width());
             ui.allocate_ui_with_layout(egui::vec2(width, queue_h), egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.set_width(width);
                 self.ui_queue(ui);
