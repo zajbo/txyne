@@ -8,6 +8,7 @@ mod canary;
 mod config;
 mod docs;
 mod export;
+mod keepfmt;
 mod download;
 mod engine;
 mod hw;

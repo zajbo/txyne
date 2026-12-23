@@ -67,12 +67,12 @@ pub fn read_text(path: &Path) -> Result<String> {
     Ok(text)
 }
 
-fn read_bytes(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>> {
     std::fs::read(path).with_context(|| format!("Cannot read {}", path.display()))
 }
 
 /// UTF-8 when valid, otherwise Windows-1250 (common for Czech and Slovak files).
-fn decode(bytes: &[u8]) -> String {
+pub(crate) fn decode(bytes: &[u8]) -> String {
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     match std::str::from_utf8(bytes) {
         Ok(s) => s.to_string(),
@@ -216,7 +216,7 @@ fn zip_entry(archive: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Result
 }
 
 /// Entity references such as `&amp;` or `&#353;` arrive as their own events.
-fn general_ref(r: &quick_xml::events::BytesRef) -> Result<String> {
+pub(crate) fn general_ref(r: &quick_xml::events::BytesRef) -> Result<String> {
     if let Some(c) = r.resolve_char_ref()? {
         return Ok(c.to_string());
     }

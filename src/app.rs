@@ -5,6 +5,7 @@ use crate::download::{human_bytes, Progress};
 use crate::engine::{self, Engine, EngineState};
 use crate::hw::{self, HwInfo};
 use crate::lang;
+use crate::keepfmt;
 use crate::llm::{self, LlmEvent};
 use crate::models;
 use crate::platform;
@@ -98,6 +99,12 @@ pub struct TxyneApp {
     doc_rx: Receiver<DocRead>,
     /// File name of the document currently shown in the input field.
     doc_name: Option<String>,
+    /// "Save with format" is running: its result (the saved file name, or an error).
+    keep_rx: Option<Receiver<Result<String, String>>>,
+    /// Progress text of that job, written by its worker thread.
+    keep_phase: Arc<Mutex<String>>,
+    /// Name of the file the last "Save with format" wrote.
+    keep_status: Option<String>,
     /// Source of the last document read or shown. Save suggests its name, also after Clear or pasted text.
     last_source: Option<std::path::PathBuf>,
 
@@ -238,6 +245,9 @@ impl TxyneApp {
             doc_tx,
             doc_rx,
             doc_name: None,
+            keep_rx: None,
+            keep_phase: Arc::new(Mutex::new(String::new())),
+            keep_status: None,
             last_source: None,
             engine: Engine::new(),
             sys: sysinfo::System::new().ok(),
@@ -377,6 +387,61 @@ impl TxyneApp {
         self.output.clear();
         self.doc_name = None;
         self.error = None;
+    }
+
+    /// Asks for a file name, then translates the document again in its own format and writes it there.
+    fn start_keep_format(&mut self, ctx: &egui::Context) {
+        let Some(doc) = self.queue.first() else { return };
+        let source = doc.source.clone();
+        let sample = doc.text.clone();
+        let ext = ext_of(&source);
+        let stem = source
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "translation".into());
+        let fixed_src = (!self.cfg.auto_detect).then(|| self.cfg.source_lang.clone());
+        let fixed_tgt = (self.tgt_choice != "auto").then(|| self.tgt_choice.clone());
+        let tgt_hint = fixed_tgt.clone().unwrap_or_else(|| self.target_code());
+        let name = if tgt_hint.is_empty() {
+            format!("{stem}.translated.{ext}")
+        } else {
+            format!("{stem}.translated_{}.{ext}", tgt_hint.to_uppercase())
+        };
+        let mut dialog = rfd::FileDialog::new()
+            .set_file_name(name)
+            .add_filter(ext.to_uppercase(), std::slice::from_ref(&ext));
+        if let Some(dir) = source.parent().filter(|d| d.is_dir()) {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(dst) = dialog.save_file() else { return };
+
+        self.error = None;
+        self.keep_status = None;
+        let hint = self.detected.as_ref().map(|d| d.code.to_string()).unwrap_or_default();
+        if let Ok(mut p) = self.keep_phase.lock() {
+            *p = "Starting…".into();
+        }
+        let (tx, rx) = channel();
+        self.keep_rx = Some(rx);
+        let cfg = self.cfg.clone();
+        let engine = self.engine.clone();
+        let phase = self.keep_phase.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let job = KeepJob {
+                cfg: &cfg,
+                engine: &engine,
+                source: &source,
+                dst: &dst,
+                sample: &sample,
+                fixed_src,
+                fixed_tgt,
+                hint: &hint,
+            };
+            let result = job.run(&phase, &ctx).map(|_| file_name(&dst));
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
     }
 
     fn save_current_translation(&mut self) {
@@ -733,6 +798,20 @@ impl TxyneApp {
     }
 
     fn poll_misc(&mut self) {
+        let finished = self.keep_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(result) = finished {
+            self.keep_rx = None;
+            match result {
+                Ok(name) => {
+                    self.keep_status = Some(name);
+                    self.error = None;
+                }
+                Err(e) => {
+                    self.keep_status = None;
+                    self.error = Some(e);
+                }
+            }
+        }
         while let Ok(msg) = self.doc_rx.try_recv() {
             let id = msg.id;
             if let Some(d) = self.queue.iter_mut().find(|d| d.id == id) {
@@ -965,6 +1044,11 @@ impl TxyneApp {
                 ui.horizontal(|ui| {
                     if let Some(e) = &self.error {
                         err_label(ui, format!("⚠ {e}"));
+                    } else if self.keep_rx.is_some() {
+                        let phase = self.keep_phase.lock().map(|p| p.clone()).unwrap_or_default();
+                        ui.label(RichText::new(phase).weak().small());
+                    } else if let Some(name) = &self.keep_status {
+                        ui.label(RichText::new(format!("Saved {name}")).weak().small());
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add_enabled(!self.output.is_empty(), egui::Button::new("📋 Copy")).clicked() {
@@ -976,6 +1060,19 @@ impl TxyneApp {
                         // Save beside Preview when only one document (or typed text) is translated.
                         if self.queue.len() <= 1 && ui.add_enabled(!self.output.is_empty(), egui::Button::new("Save")).clicked() {
                             self.save_current_translation();
+                        }
+                        // One document in a format that can keep its layout: translate the whole file again, in that format.
+                        if let Some(doc) = self.queue.first().filter(|_| self.queue.len() == 1) {
+                            if keepfmt::supported(&ext_of(&doc.source)) {
+                                let ready = matches!(doc.status, DocStatus::Ready | DocStatus::Done | DocStatus::TranslateFailed(_));
+                                let enabled = ready && !self.busy && self.keep_rx.is_none();
+                                let resp = ui
+                                    .add_enabled(enabled, egui::Button::new("Save with format"))
+                                    .on_hover_text("Translates the whole file again and keeps its layout, styles, tables and pictures. Works for DOCX, ODT, EPUB, HTML, SRT and VTT.");
+                                if resp.clicked() {
+                                    self.start_keep_format(ui.ctx());
+                                }
+                            }
                         }
                     });
                 });
@@ -2575,6 +2672,67 @@ fn read_pdf_scan(path: &std::path::Path, cfg: &crate::config::Config, engine: &c
 
 /// Where images are read: the API endpoint, or the own engine that also translates.
 /// The OCR model is used when set; otherwise the translation model.
+/// Lower-case extension of a path, empty when there is none.
+fn ext_of(path: &std::path::Path) -> String {
+    path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
+}
+
+/// One "Save with format" job: detect the language, translate the file, write it.
+struct KeepJob<'a> {
+    cfg: &'a crate::config::Config,
+    engine: &'a crate::engine::Engine,
+    source: &'a std::path::Path,
+    dst: &'a std::path::Path,
+    sample: &'a str,
+    fixed_src: Option<String>,
+    fixed_tgt: Option<String>,
+    hint: &'a str,
+}
+
+impl KeepJob<'_> {
+    fn run(&self, phase: &Arc<Mutex<String>>, ctx: &egui::Context) -> Result<(), String> {
+        let cfg = self.cfg;
+        let (base, key, model) = match cfg.backend {
+            Backend::Api => (cfg.api_url.clone(), cfg.api_key.clone(), cfg.api_model.clone()),
+            Backend::Local => {
+                self.engine.ensure_running(cfg).map_err(|e| e.to_string())?;
+                (Engine::base_url(cfg), String::new(), cfg.local_model.clone())
+            }
+        };
+        let src = match &self.fixed_src {
+            Some(s) => s.clone(),
+            None => {
+                let all = lang::all();
+                let codes: Vec<&str> = all.iter().map(|l| l.0.as_str()).collect();
+                let sample: String = self.sample.chars().take(1500).collect();
+                llm::detect_language(&base, &key, &model, &sample, &codes).unwrap_or_else(|_| self.hint.to_string())
+            }
+        };
+        let tgt = self
+            .fixed_tgt
+            .clone()
+            .unwrap_or_else(|| lang::smart_target(&src, &cfg.primary_lang, &cfg.secondary_lang));
+        let src_name = if src.is_empty() { "the source language".to_string() } else { lang::name(&src) };
+        let system = format!(
+            "{}\n\n{}",
+            cfg.system_prompt.replace("{source}", &src_name).replace("{target}", &lang::name(&tgt)),
+            keepfmt::MARKER_RULE
+        );
+        let temperature = cfg.temperature;
+        let mut ask = |user: &str| llm::complete(&base, &key, &model, &system, user, temperature);
+        let mut progress = |done: usize, total: usize| {
+            if let Ok(mut p) = phase.lock() {
+                *p = format!("Translating {done} of {total} parts…");
+            }
+            ctx.request_repaint();
+        };
+        let cancel = AtomicBool::new(false);
+        keepfmt::translate_file(self.source, self.dst, &mut ask, &mut progress, &cancel).map_err(|e| format!("{e:#}"))?;
+        self.engine.touch();
+        Ok(())
+    }
+}
+
 fn ocr_endpoint(cfg: &crate::config::Config, engine: &crate::engine::Engine) -> Result<(String, String, String), String> {
     let mut chosen = cfg.image_model.clone();
     if cfg.backend == Backend::Local && !chosen.is_empty() && !crate::config::models_dir().join(&chosen).is_file() {
