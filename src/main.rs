@@ -9,6 +9,7 @@ mod config;
 mod docs;
 mod export;
 mod keepfmt;
+mod pdfkeep;
 mod download;
 mod engine;
 mod hw;

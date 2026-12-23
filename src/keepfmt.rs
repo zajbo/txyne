@@ -32,7 +32,7 @@ const BATCH_CHARS: usize = 2500;
 
 /// Extensions that Preview-with-format can translate.
 pub fn supported(ext: &str) -> bool {
-    matches!(ext, "docx" | "odt" | "epub" | "html" | "htm" | "srt" | "vtt")
+    matches!(ext, "docx" | "odt" | "epub" | "html" | "htm" | "srt" | "vtt" | "pdf")
 }
 
 /// Translates `src` into `dst` in the same format. `ask` sends one numbered batch and returns the answer.
@@ -58,6 +58,9 @@ pub fn translate_file(
             std::fs::write(dst, out.concat()).with_context(|| format!("Cannot write {}", dst.display()))
         }
         "srt" | "vtt" => translate_subtitles(src, dst, ask, progress, cancel),
+        "pdf" => {
+            crate::pdfkeep::translate_pdf(src, dst, ask, progress, cancel).map(|_| ())
+        }
         other => bail!("Translating .{other} with its format is not supported"),
     }
 }
