@@ -921,7 +921,8 @@ impl TxyneApp {
                     self.ui_queue(ui);
                 }
                 if let Some(name) = &self.doc_name {
-                    ui.add(egui::Label::new(RichText::new(format!("From: {name}")).weak().small()).truncate());
+                    ui.add(egui::Label::new(RichText::new(format!("From: {name}")).weak().small()).truncate())
+                        .on_hover_text(name);
                 }
                 ui.add_space(8.0);
                 // With a queue on screen, the controls row comes back once the list is cleared.
@@ -929,6 +930,9 @@ impl TxyneApp {
                     ui.horizontal(|ui| {
                         self.ui_mic(ui);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Clear").clicked() {
+                                self.clear_input();
+                            }
                             ui.label(RichText::new(format!("{} chars", self.input.chars().count())).weak().small());
                         });
                     });
@@ -962,9 +966,6 @@ impl TxyneApp {
                         // Save beside Preview when only one document (or typed text) is translated.
                         if self.queue.len() <= 1 && ui.add_enabled(!self.output.is_empty(), egui::Button::new("Save")).clicked() {
                             self.save_current_translation();
-                        }
-                        if self.queue.is_empty() && ui.button("Clear").clicked() {
-                            self.clear_input();
                         }
                     });
                 });
@@ -1065,14 +1066,6 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
             .show(ui, |ui| {
                 for (i, d) in self.queue.iter().enumerate() {
                     ui.horizontal(|ui| {
-                        let selected = self.selected == Some(i);
-                        if ui
-                            .add(egui::Button::selectable(selected, RichText::new(&d.name).small()).truncate())
-                            .on_hover_text("Show this file in the panes")
-                            .clicked()
-                        {
-                            action = Some((i, QueueAction::Select));
-                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add_enabled(!self.busy, egui::Button::new("Remove").small()).on_hover_text("Remove from list").clicked() {
                                 action = Some((i, QueueAction::Remove));
@@ -1109,6 +1102,15 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                                     ui.label(RichText::new("Done").weak().small());
                                 }
                             }
+                            // The name comes last, so it takes the space left over and is cut with "…"; the full name is in the tooltip.
+                            let selected = self.selected == Some(i);
+                            if ui
+                                .add(egui::Button::selectable(selected, RichText::new(&d.name).small()).truncate())
+                                .on_hover_text(format!("{}\nShow this file in the panes", d.name))
+                                .clicked()
+                            {
+                                action = Some((i, QueueAction::Select));
+                            }
                         });
                     });
                 }
@@ -1118,6 +1120,8 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
         if clear {
             self.queue.clear();
             self.queue_auto = false;
+            self.selected = None;
+            self.clear_input();
         }
         if translate_all {
             self.queue_auto = true;
