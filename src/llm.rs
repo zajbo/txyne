@@ -278,20 +278,6 @@ pub fn read_image(
     prompt: &str,
     bytes: &[u8],
     mime: &str,
-) -> anyhow::Result<String> {
-    read_image_within(base_url, api_key, model, prompt, bytes, mime, OCR_TIMEOUT)
-}
-
-/// Longest wait for one image: a model that accepts the request but never answers must not hang the app.
-pub const OCR_TIMEOUT: Duration = Duration::from_secs(120);
-
-fn read_image_within(
-    base_url: &str,
-    api_key: &str,
-    model: &str,
-    prompt: &str,
-    bytes: &[u8],
-    mime: &str,
     timeout: Duration,
 ) -> anyhow::Result<String> {
     use base64::Engine as _;
@@ -487,7 +473,7 @@ mod stream_tests {
             sock.write_all(resp.as_bytes()).unwrap();
         });
         let base = format!("http://{addr}");
-        let out = read_image(&base, "", "vision", "Read the text.", b"\x89PNG\r\n\x1a\n", "image/png").unwrap();
+        let out = read_image(&base, "", "vision", "Read the text.", b"\x89PNG\r\n\x1a\n", "image/png", Duration::from_secs(30)).unwrap();
         assert_eq!(out, "Ahoj světe");
         server.join().unwrap();
     }
@@ -502,7 +488,7 @@ mod stream_tests {
             std::thread::sleep(Duration::from_secs(5));
         });
         let base = format!("http://{addr}");
-        let err = read_image_within(&base, "", "vision", "Read.", b"x", "image/png", Duration::from_secs(1))
+        let err = read_image(&base, "", "vision", "Read.", b"x", "image/png", Duration::from_secs(1))
             .unwrap_err()
             .to_string();
         assert!(err.contains("did not answer within 1 s"), "{err}");

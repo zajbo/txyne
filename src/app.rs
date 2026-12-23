@@ -1820,6 +1820,12 @@ impl TxyneApp {
                 ui.label("Instruction");
                 changed |= ui.add(egui::TextEdit::multiline(&mut self.cfg.image_prompt).desired_rows(4).desired_width(360.0)).changed();
                 ui.end_row();
+                ui.label("Timeout");
+                ui.horizontal(|ui| {
+                    changed |= ui.add(egui::DragValue::new(&mut self.cfg.image_timeout_s).range(30..=36000).suffix(" s")).changed();
+                    ui.label(RichText::new("per image; slow CPUs need more time").weak().small());
+                });
+                ui.end_row();
             });
             if ui.small_button("Reset instruction").clicked() {
                 self.cfg.image_prompt = crate::config::DEFAULT_IMAGE_PROMPT.into();
@@ -2439,7 +2445,8 @@ fn read_document(path: &std::path::Path, cfg: &crate::config::Config) -> Result<
     } else {
         cfg.image_prompt.clone()
     };
-    crate::llm::read_image(&cfg.api_url, &cfg.api_key, &model, &prompt, &bytes, mime)
+    let timeout = std::time::Duration::from_secs(u64::from(cfg.image_timeout_s.max(30)));
+    crate::llm::read_image(&cfg.api_url, &cfg.api_key, &model, &prompt, &bytes, mime, timeout)
         .map_err(|e| e.to_string())
 }
 
