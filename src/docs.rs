@@ -412,11 +412,16 @@ fn decode_entity(s: &[char]) -> Option<(char, usize)> {
 pub fn open_html_preview(html: &str) -> Result<(), String> {
     let path = std::env::temp_dir().join(format!("txyne-preview-{}.html", std::process::id()));
     std::fs::write(&path, safe_html(html)).map_err(|e| format!("Cannot write preview: {e}"))?;
+    open_file(&path)
+}
+
+/// Opens a file with the program that is registered for its type (browser, Word, PDF viewer...).
+pub fn open_file(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
-    let launched = std::process::Command::new("explorer").arg(&path).spawn();
+    let launched = std::process::Command::new("explorer").arg(path).spawn();
     #[cfg(not(windows))]
-    let launched = std::process::Command::new("xdg-open").arg(&path).spawn();
-    launched.map(|_| ()).map_err(|e| format!("Cannot open browser: {e}"))
+    let launched = std::process::Command::new("xdg-open").arg(path).spawn();
+    launched.map(|_| ()).map_err(|e| format!("Cannot open {}: {e}", path.display()))
 }
 
 /// Removes script, iframe, object, embed and style-free active content and adds a strict policy.

@@ -429,6 +429,12 @@ impl TxyneApp {
         let mut open = true;
         let ext = self.output_ext.clone();
         let text = self.output.clone();
+        let stem = self
+            .doc_name
+            .as_deref()
+            .and_then(|n| std::path::Path::new(n).file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "translation".into());
         let mut browser_error: Option<String> = None;
         egui::Window::new("Preview")
             .open(&mut open)
@@ -444,6 +450,15 @@ impl TxyneApp {
                     ui.label(RichText::new("HTML opens in your web browser, the way it looks on a web page. Scripts are switched off.").weak().small());
                     if ui.button("Open in browser").clicked() {
                         browser_error = crate::docs::open_html_preview(&text).err();
+                    }
+                }
+                e if crate::export::can_export(e) => {
+                    ui.label(RichText::new(format!("The reader can write .{e} files, so Preview saves the translation as a .{e} file and opens it in the program for that format.")).weak().small());
+                    if ui.button(format!("Open as .{e}")).clicked() {
+                        browser_error = crate::export::write_preview(e, &stem, &text)
+                            .map_err(|err| format!("{err:#}"))
+                            .and_then(|path| crate::docs::open_file(&path))
+                            .err();
                     }
                 }
                 _ => {

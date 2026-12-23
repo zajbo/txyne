@@ -6,6 +6,7 @@ mod brand;
 mod canary;
 mod config;
 mod docs;
+mod export;
 mod download;
 mod engine;
 mod hw;
