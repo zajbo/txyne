@@ -2,6 +2,7 @@
 //! Txyne – InterGalactic Multi-Purpose-Entity Know-It-All: a lightweight helper powered by local LLMs (translation, voice input).
 
 mod app;
+mod applog;
 mod brand;
 mod canary;
 mod config;
@@ -18,6 +19,7 @@ mod platform;
 mod voice;
 
 fn main() -> eframe::Result<()> {
+    applog::init();
     update::cleanup_old();
     // After an update/rollback the previous process may still be shutting down.
     if std::env::args().any(|a| a == "--restarted") {

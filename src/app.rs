@@ -600,6 +600,7 @@ impl TxyneApp {
                     self.notify_done();
                 }
                 LlmEvent::Error(e) => {
+                    log::error!("translation failed: {e}");
                     self.error = Some(e);
                     finished = true;
                 }
@@ -864,10 +865,6 @@ impl TxyneApp {
                     {
                         self.start_translation();
                     }
-                    // Left of Translate: the vision model, shown only when an image is in play.
-                    if self.image_in_play() {
-                        self.image_model_combo(ui);
-                    }
                 }
             });
         });
@@ -982,56 +979,6 @@ impl TxyneApp {
     fn ocr_model_label(&self) -> String {
         if self.cfg.image_model.is_empty() { self.cfg.api_model.clone() } else { self.cfg.image_model.clone() }
             .chars().take(40).collect::<String>()
-    }
-
-    /// True when the current document, or a queued one, is an image.
-    fn image_in_play(&self) -> bool {
-        let current = self.doc_name.as_deref().map(|n| crate::docs::is_image(std::path::Path::new(n))).unwrap_or(false);
-        current || self.queue.iter().any(|d| crate::docs::is_image(&d.source))
-    }
-
-    /// Dropdown of the vision model used to read images (OCR). The list comes from the
-    /// API endpoint; the refresh button loads it when Settings has not done so yet.
-    fn image_model_combo(&mut self, ui: &mut egui::Ui) {
-        let fetched = self.api_models.lock().unwrap().clone();
-        let models = fetched.clone().unwrap_or_default();
-        let shown = if self.cfg.image_model.is_empty() {
-            "Image model: same as API".to_string()
-        } else {
-            self.cfg.image_model.clone()
-        };
-        let mut changed = false;
-        egui::ComboBox::from_id_salt("image_model")
-            .width(190.0)
-            .selected_text(shown)
-            .show_ui(ui, |ui| {
-                if ui.selectable_label(self.cfg.image_model.is_empty(), "Same as API model").clicked() {
-                    self.cfg.image_model.clear();
-                    changed = true;
-                }
-                for m in &models {
-                    if ui.selectable_label(&self.cfg.image_model == m, m).clicked() {
-                        self.cfg.image_model = m.clone();
-                        changed = true;
-                    }
-                }
-            })
-            .response
-            .on_hover_text("Vision model for reading images and scans (OCR). Choose one that accepts images.");
-        if changed {
-            self.save();
-        }
-        if ui.small_button("⟳").on_hover_text("Load the model list from the API endpoint").clicked() {
-            let (u, k, slot, ctx) = (self.cfg.api_url.clone(), self.cfg.api_key.clone(), self.api_models.clone(), self.ctx.clone());
-            std::thread::spawn(move || {
-                *slot.lock().unwrap() = crate::llm::list_models(&u, &k).map_err(|e| e.to_string());
-                ctx.request_repaint();
-            });
-        }
-        if let Err(e) = fetched {
-            ui.label(RichText::new(e).small().color(Color32::LIGHT_RED))
-                .on_hover_text("Could not load the model list");
-        }
     }
 
     fn ui_queue(&mut self, ui: &mut egui::Ui) {
@@ -1578,7 +1525,7 @@ impl TxyneApp {
                         ui.label("API key");
                         { let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.api_key).password(true).hint_text("optional").desired_width(360.0)); changed |= r.changed() | field_menu(&r, &mut self.cfg.api_key); }
                         ui.end_row();
-                        ui.label("Model");
+                        ui.label("Translation model");
                         ui.horizontal(|ui| {
                             { let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.api_model).desired_width(240.0)); changed |= r.changed() | field_menu(&r, &mut self.cfg.api_model); }
                             if ui.button("Fetch list").clicked() {
@@ -1660,7 +1607,7 @@ impl TxyneApp {
                         });
                         ui.end_row();
 
-                        ui.label("Model");
+                        ui.label("Translation model");
                         egui::ComboBox::from_id_salt("lm")
                             .width(360.0)
                             .selected_text(if self.cfg.local_model.is_empty() { "— choose in Models tab —" } else { &self.cfg.local_model })
@@ -1692,6 +1639,12 @@ impl TxyneApp {
                         ui.horizontal(|ui| {
                             changed |= ui.add(egui::Slider::new(&mut self.cfg.keep_alive_min, 0..=240).suffix(" min")).changed();
                             ui.label(RichText::new("0 = until app exits").weak().small());
+                        });
+                        ui.end_row();
+                        ui.label("Timeout");
+                        ui.horizontal(|ui| {
+                            changed |= ui.add(egui::DragValue::new(&mut self.cfg.image_timeout_s).range(30..=36000).suffix(" s")).changed();
+                            ui.label(RichText::new("waiting time for an OCR answer").weak().small());
                         });
                         ui.end_row();
                         ui.label("On exit");
@@ -1726,6 +1679,47 @@ impl TxyneApp {
                 }
             }
 
+            section(ui, "OCR");
+            let models: Vec<String> = self.api_models.lock().unwrap().clone().unwrap_or_default();
+            let fetch_err = self.api_models.lock().unwrap().clone().err();
+            egui::Grid::new("ocr_eng").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.label("OCR/Vision Model");
+                ui.horizontal(|ui| {
+                    let shown = if self.cfg.image_model.is_empty() { "— choose —".to_string() } else { self.cfg.image_model.clone() };
+                    egui::ComboBox::from_id_salt("ocr_model").width(340.0).selected_text(shown).show_ui(ui, |ui| {
+                        for m in &models {
+                            changed |= ui.selectable_value(&mut self.cfg.image_model, m.clone(), m).changed();
+                        }
+                    });
+                    if ui.small_button("⟳").on_hover_text("Load the model list from the endpoint").clicked() {
+                        let (u, k, slot, ctx) = (self.cfg.api_url.clone(), self.cfg.api_key.clone(), self.api_models.clone(), self.ctx.clone());
+                        std::thread::spawn(move || {
+                            *slot.lock().unwrap() = llm::list_models(&u, &k).map_err(|e| e.to_string());
+                            ctx.request_repaint();
+                        });
+                    }
+                });
+                ui.end_row();
+                if self.cfg.backend == Backend::Local {
+                    ui.label("OCR endpoint");
+                    { let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.api_url).desired_width(360.0)); changed |= r.changed() | field_menu(&r, &mut self.cfg.api_url); }
+                    ui.end_row();
+                    ui.label("OCR API key");
+                    { let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.api_key).password(true).hint_text("optional").desired_width(360.0)); changed |= r.changed() | field_menu(&r, &mut self.cfg.api_key); }
+                    ui.end_row();
+                }
+                ui.label("OCR timeout");
+                ui.horizontal(|ui| {
+                    changed |= ui.add(egui::DragValue::new(&mut self.cfg.image_timeout_s).range(30..=36000).suffix(" s")).changed();
+                    ui.label(RichText::new("per image, slow CPUs need more").weak().small());
+                });
+                ui.end_row();
+            });
+            if let Some(e) = fetch_err {
+                err_label(ui, e);
+            }
+            ui.label(RichText::new("Images are read by a vision model on the API endpoint (Ollama, LM Studio or a cloud API), also when translation runs on your own engine. Choose a model that accepts images.").weak().small());
+
             section(ui, "Generation");
             egui::Grid::new("gen").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 ui.label("Temperature");
@@ -1741,6 +1735,15 @@ impl TxyneApp {
                             changed = true;
                         }
                     });
+                });
+                ui.end_row();
+                ui.label("OCR/Vision prompt");
+                ui.vertical(|ui| {
+                    changed |= ui.add(egui::TextEdit::multiline(&mut self.cfg.image_prompt).desired_width(520.0).desired_rows(4)).changed();
+                    if ui.small_button("Reset").clicked() {
+                        self.cfg.image_prompt = crate::config::DEFAULT_IMAGE_PROMPT.into();
+                        changed = true;
+                    }
                 });
                 ui.end_row();
             });
@@ -1820,29 +1823,6 @@ impl TxyneApp {
             changed |= ui.checkbox(&mut self.cfg.start_hidden, "Start hidden in tray").changed();
             changed |= ui.checkbox(&mut self.cfg.close_to_tray, "Close button hides to tray (otherwise it quits and frees RAM)").changed();
             changed |= ui.checkbox(&mut self.cfg.hide_on_minimize, "Hide to system tray when minimized").changed();
-
-            section(ui, "Advanced · Image reading (OCR)");
-            ui.label(RichText::new("A vision model on the API endpoint above reads text from images (PNG, JPG, WEBP, GIF, BMP). Pick the model next to Translate, or set it here.").weak().small());
-            ui.add_space(4.0);
-            egui::Grid::new("image_ocr").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                ui.label("Model");
-                let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.image_model).hint_text("empty = same as API model").desired_width(300.0));
-                changed |= r.changed();
-                ui.end_row();
-                ui.label("Instruction");
-                changed |= ui.add(egui::TextEdit::multiline(&mut self.cfg.image_prompt).desired_rows(4).desired_width(360.0)).changed();
-                ui.end_row();
-                ui.label("Timeout");
-                ui.horizontal(|ui| {
-                    changed |= ui.add(egui::DragValue::new(&mut self.cfg.image_timeout_s).range(30..=36000).suffix(" s")).changed();
-                    ui.label(RichText::new("per image; slow CPUs need more time").weak().small());
-                });
-                ui.end_row();
-            });
-            if ui.small_button("Reset instruction").clicked() {
-                self.cfg.image_prompt = crate::config::DEFAULT_IMAGE_PROMPT.into();
-                changed = true;
-            }
 
             section(ui, "Voice input");
             changed |= ui.checkbox(&mut self.cfg.voice_enabled, "Enable push-to-talk (speech model runs on CPU)").changed();
@@ -2113,6 +2093,11 @@ impl TxyneApp {
                     ui.end_row();
                 }
             });
+            section(ui, "Log");
+            ui.label(RichText::new(format!("Errors are written to {}", crate::applog::path().display())).weak().small());
+            if ui.button("Open log file").clicked() {
+                let _ = crate::docs::open_file(&crate::applog::path());
+            }
             section(ui, "Readable document formats");
             ui.label(RichText::new("Drop a file on the Translate tab and its text is loaded into the input field. Everything is read by libraries built into the program, so nothing is downloaded. Images are read by a vision model on the API endpoint (OCR).").weak().small());
             ui.add_space(6.0);
@@ -2442,6 +2427,14 @@ fn output_ext_for(name: &str) -> String {
 
 /// Reads a dropped file: images through the vision model (OCR), everything else by `docs`.
 fn read_document(path: &std::path::Path, cfg: &crate::config::Config) -> Result<String, String> {
+    let result = read_document_inner(path, cfg);
+    if let Err(e) = &result {
+        log::error!("reading {}: {e}", path.display());
+    }
+    result
+}
+
+fn read_document_inner(path: &std::path::Path, cfg: &crate::config::Config) -> Result<String, String> {
     if !crate::docs::is_image(path) {
         return crate::docs::read_text(path).map_err(|e| e.to_string());
     }
@@ -2451,7 +2444,10 @@ fn read_document(path: &std::path::Path, cfg: &crate::config::Config) -> Result<
     }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let mime = crate::docs::image_mime(path).unwrap_or("image/png");
-    let model = if cfg.image_model.is_empty() { cfg.api_model.clone() } else { cfg.image_model.clone() };
+    if cfg.image_model.is_empty() {
+        return Err("Choose an OCR/Vision model in Settings › Translation engine.".into());
+    }
+    let model = cfg.image_model.clone();
     let prompt = if cfg.image_prompt.trim().is_empty() {
         crate::config::DEFAULT_IMAGE_PROMPT.to_string()
     } else {

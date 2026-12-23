@@ -134,6 +134,7 @@ impl Engine {
                     if let Ok(Some(status)) = c.try_wait() {
                         inner.child = None;
                         let msg = format!("llama-server exited ({status}) – model too big or not compatible?");
+                        log::error!("engine: {msg}");
                         self.set_state(EngineState::Error(msg.clone()));
                         anyhow::bail!(msg);
                     }
@@ -143,6 +144,7 @@ impl Engine {
             }
             std::thread::sleep(Duration::from_millis(250));
         }
+        log::error!("engine: model did not load within 30 min");
         self.set_state(EngineState::Error("timeout while loading model (30 min)".into()));
         anyhow::bail!("timeout while loading model (30 min)")
     }
