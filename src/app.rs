@@ -96,6 +96,8 @@ pub struct TxyneApp {
     doc_rx: Receiver<DocRead>,
     /// File name of the document currently shown in the input field.
     doc_name: Option<String>,
+    /// Source of the last document read or shown. Save suggests its name, also after Clear or pasted text.
+    last_source: Option<std::path::PathBuf>,
 
     // engine & resources
     engine: Arc<Engine>,
@@ -234,6 +236,7 @@ impl TxyneApp {
             doc_tx,
             doc_rx,
             doc_name: None,
+            last_source: None,
             engine: Engine::new(),
             sys: sysinfo::System::new().ok(),
             last_sys: Instant::now() - Duration::from_secs(10),
@@ -334,6 +337,7 @@ impl TxyneApp {
             let path = paths.into_iter().next().unwrap_or_default();
             self.error = None;
             self.doc_name = Some(file_name(&path));
+            self.last_source = Some(path.clone());
             self.reading_single = true;
             self.spawn_read(ctx, None, path);
         } else {
@@ -386,6 +390,7 @@ impl TxyneApp {
         }
         self.input = self.queue[i].text.clone();
         self.doc_name = Some(self.queue[i].name.clone());
+        self.last_source = Some(self.queue[i].source.clone());
         self.queue[i].status = DocStatus::Translating;
         self.translating = Some(i);
         self.selected = Some(i);
@@ -859,8 +864,10 @@ impl TxyneApp {
                     {
                         self.start_translation();
                     }
-                    // Left of Translate: the vision model used for images and scans.
-                    self.image_model_combo(ui);
+                    // Left of Translate: the vision model, shown only when an image is in play.
+                    if self.image_in_play() {
+                        self.image_model_combo(ui);
+                    }
                 }
             });
         });
@@ -892,12 +899,13 @@ impl TxyneApp {
                 });
                 ui.add(
                     egui::Label::new(
-                        RichText::new(format!("Drop a file here to read it: {}. Images ({}) are read by OCR.", crate::docs::FORMATS, crate::docs::IMAGE_FORMATS))
+                        RichText::new("Drop a file here to read it.")
                             .weak()
                             .small(),
                     )
                     .wrap(),
-                );
+                )
+                .on_hover_text(format!("Documents: {}\nImages (OCR): {}", crate::docs::FORMATS, crate::docs::IMAGE_FORMATS));
                 if !self.queue.is_empty() {
                     self.ui_queue(ui);
                 }
@@ -949,6 +957,16 @@ impl TxyneApp {
                         if ui.add_enabled(!self.output.is_empty(), egui::Button::new("Preview")).clicked() {
                             self.show_preview = true;
                         }
+                        if ui.add_enabled(!self.output.is_empty() && !self.busy, egui::Button::new("💾 Save"))
+                            .on_hover_text("Save the translation as a .txt file; the name follows the last document")
+                            .clicked()
+                        {
+                            let source = self.last_source.clone().unwrap_or_else(|| std::path::PathBuf::from("translation"));
+                            let target = self.last_pair.1.clone();
+                            if let Err(e) = save_translation(&source, &self.output, &target) {
+                                self.error = Some(e);
+                            }
+                        }
                     });
                 });
             });
@@ -956,6 +974,12 @@ impl TxyneApp {
     }
 
     /// List of dropped documents: each one translated separately, with its own Copy and Save.
+    /// True when the current document, or a queued one, is an image.
+    fn image_in_play(&self) -> bool {
+        let current = self.doc_name.as_deref().map(|n| crate::docs::is_image(std::path::Path::new(n))).unwrap_or(false);
+        current || self.queue.iter().any(|d| crate::docs::is_image(&d.source))
+    }
+
     /// Dropdown of the vision model used to read images (OCR). The list comes from the
     /// API endpoint; the refresh button loads it when Settings has not done so yet.
     fn image_model_combo(&mut self, ui: &mut egui::Ui) {
@@ -1785,6 +1809,23 @@ impl TxyneApp {
             changed |= ui.checkbox(&mut self.cfg.close_to_tray, "Close button hides to tray (otherwise it quits and frees RAM)").changed();
             changed |= ui.checkbox(&mut self.cfg.hide_on_minimize, "Hide to system tray when minimized").changed();
 
+            section(ui, "Advanced · Image reading (OCR)");
+            ui.label(RichText::new("A vision model on the API endpoint above reads text from images (PNG, JPG, WEBP, GIF, BMP). Pick the model next to Translate, or set it here.").weak().small());
+            ui.add_space(4.0);
+            egui::Grid::new("image_ocr").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.label("Model");
+                let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.image_model).hint_text("empty = same as API model").desired_width(300.0));
+                changed |= r.changed();
+                ui.end_row();
+                ui.label("Instruction");
+                changed |= ui.add(egui::TextEdit::multiline(&mut self.cfg.image_prompt).desired_rows(4).desired_width(360.0)).changed();
+                ui.end_row();
+            });
+            if ui.small_button("Reset instruction").clicked() {
+                self.cfg.image_prompt = crate::config::DEFAULT_IMAGE_PROMPT.into();
+                changed = true;
+            }
+
             section(ui, "Voice input");
             changed |= ui.checkbox(&mut self.cfg.voice_enabled, "Enable push-to-talk (speech model runs on CPU)").changed();
             ui.horizontal(|ui| {
@@ -1887,24 +1928,6 @@ impl TxyneApp {
                         err_label(ui, "Download finished, but the model is not complete. Press Download again.");
                     }
                 }
-                ui.add_space(12.0);
-                egui::CollapsingHeader::new("Advanced · Image reading (OCR)")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("A vision model on the API endpoint above reads text from images (PNG, JPG, WEBP, GIF, BMP). Pick the model next to Translate, or set it here.").weak().small());
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Model");
-                            let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.image_model).hint_text("empty = same as API model").desired_width(300.0));
-                            changed |= r.changed();
-                        });
-                        ui.label("Instruction");
-                        changed |= ui.add(egui::TextEdit::multiline(&mut self.cfg.image_prompt).desired_rows(4).desired_width(f32::INFINITY)).changed();
-                        if ui.small_button("Reset instruction").clicked() {
-                            self.cfg.image_prompt = crate::config::DEFAULT_IMAGE_PROMPT.into();
-                            changed = true;
-                        }
-                    });
             });
         });
         if changed {
