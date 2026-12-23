@@ -87,7 +87,7 @@ Only models from [huggingface.co/istupakov](https://huggingface.co/istupakov?sea
 
 ## Your data
 
-Everything is stored in two folders: `%LOCALAPPDATA%\Txyne` (engine, models) and `%APPDATA%\Txyne` (settings). Delete them to remove all traces. Texts are never uploaded. The only internet traffic is downloading models/engine and checking for updates.
+Everything is stored in one folder: `%LOCALAPPDATA%\Txyne` (settings, log, engine, models, voice). Delete it to remove all traces. Texts are never uploaded. The only internet traffic is downloading models/engine and checking for updates.
 
 ## For your company: your own name, logo and colour
 

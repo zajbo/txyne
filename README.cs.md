@@ -76,7 +76,7 @@ Fungují jen modely z [huggingface.co/istupakov](https://huggingface.co/istupako
 
 ## Vaše data
 
-Vše je ve dvou složkách: `%LOCALAPPDATA%\Txyne` (engine, modely) a `%APPDATA%\Txyne` (nastavení). Smažete je a po programu nic nezůstane. Texty se nikam neposílají. Internet se používá jen ke stažení modelů a enginu a ke kontrole aktualizací.
+Vše je v jedné složce: `%LOCALAPPDATA%\Txyne` (nastavení, log, engine, modely, hlas). Smažete ji a po programu nic nezůstane. Texty se nikam neposílají. Internet se používá jen ke stažení modelů a enginu a ke kontrole aktualizací.
 
 ## Pro firmu: vlastní jméno, logo a barva
 

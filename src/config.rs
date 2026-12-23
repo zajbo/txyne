@@ -1,4 +1,4 @@
-//! Persistent configuration (TOML in %APPDATA%\Txyne\config.toml) and data paths.
+//! Persistent configuration (TOML in %LOCALAPPDATA%\Txyne\config.toml) and data paths.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -153,6 +153,7 @@ impl Default for Config {
 
 impl Config {
     pub fn load() -> Self {
+        migrate_old_config();
         let cfg: Self = std::fs::read_to_string(config_file())
             .ok()
             .and_then(|s| toml::from_str::<Self>(&s).ok())
@@ -173,11 +174,19 @@ impl Config {
     }
 }
 
+/// Settings file: in the data folder, next to the engine, models, voice and log.
 fn config_file() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(APP_NAME)
-        .join("config.toml")
+    data_dir().join("config.toml")
+}
+
+/// Older versions kept the settings in %APPDATA%\Txyne. If that file exists and the new one does not,
+/// it is copied over once. The old file is left in place.
+fn migrate_old_config() {
+    let old = dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join(APP_NAME).join("config.toml");
+    let new = config_file();
+    if !new.exists() && old.is_file() && std::fs::copy(&old, &new).is_ok() {
+        log::info!("settings copied from {} to {}", old.display(), new.display());
+    }
 }
 
 /// %LOCALAPPDATA%\Txyne
