@@ -7,7 +7,7 @@
 ### InterGalactic Multi-Purpose-Entity
 ### It knows it all → like your Tchyne
 
-**A tiny helper that runs on your own computer. Today it translates and turns speech into text.**
+**A tiny helper that runs on your own computer. Today it translates, reads documents and images, and turns speech into text.**
 Select text anywhere, press **Ctrl+Alt+T**, read the translation. Nothing is sent to the cloud.
 
 [**⬇ Download for Windows**](https://github.com/zajbo/txyne/releases/latest) · [Čeština](README.cs.md) · [Branding for your company](docs/BRANDING.md) · [Build it yourself](docs/BUILD.md)
@@ -27,6 +27,7 @@ It translates text with an AI model that lives **on your PC**, so your texts sta
 * **It knows the language** – tick *Auto-detect* and Txyne works out what you wrote. Czech text goes to English, everything else goes to Czech (you choose the pair).
 * **One shortcut** – select text in any program, press `Ctrl+Alt+T`, the translation pops up.
 * **A notification** tells you when a long translation is ready.
+* **Documents and images** – drop a file in, Txyne reads PDF, DOCX, ODT, EPUB, RTF, HTML, TXT, MD, CSV, JSON, SRT/VTT and images (PNG, JPG, WEBP, GIF, BMP) and translates the text. Scans are read by a vision model (see below).
 * **It helps you pick a model** – it measures your computer and suggests the best free translation models.
 * **Status bar** – which model is used, speed (tokens per second), free memory, time of the last translation.
 * **Updates per component** in *About*: the program, the llama.cpp engine and the speech model each have their own button.
@@ -54,7 +55,18 @@ It translates text with an AI model that lives **on your PC**, so your texts sta
 | Translate text from another program | Select it there, press **Ctrl+Alt+T** |
 | Speak instead of typing | Click **🎤 Click to talk**, speak, click again |
 | Pick the target language | Use the list next to the arrows (*Smart* = automatic) |
-| Hide the window | Press **Esc**. Quit from the tray icon (or just close the window) |
+| Read text from a picture or scan | Drop the file in, or pick it from the list. It is read by the **OCR/Vision model** |
+| Hide the window | Press **Esc** (the window is minimized). Quit from the tray icon (or just close the window) |
+
+## Documents, images and scans
+
+* **Formats:** PDF, DOCX, ODT, EPUB, RTF, HTML, TXT, MD, CSV, JSON, SRT, VTT, and images PNG, JPG, WEBP, GIF, BMP (up to 15 MB each).
+* **Text is read directly** from documents with a text layer. Files with no text (scans, photos) go to the **OCR/Vision model**.
+* **Scanned PDFs:** each page that holds a picture is read by the vision model, in page order. Tables stay tables (Markdown).
+* **Choose the model** in *Settings → Translation engine → OCR/Vision Model*, or in the dropdown left of **Translate**. Empty means "same as translation model", which only works if that model can see images.
+* **Local engine:** the OCR model needs its vision projector (`mmproj` file). Txyne downloads it together with the model. Recommended: `ornith-ai/Ornith-1.5-9B-GGUF:Q4_K_M` or `empero-ai/Qwythos-9B-v2-GGUF:Q4_K_M`. Text-only models (for example Hy-MT3) cannot read images.
+* **Limits:** text drawn as vector graphics without a text layer, CCITT and JPEG 2000 scans are not read. A PDF that has some text and some scanned pages is read by the text layer only; the pictures are used only when the PDF has no text at all.
+* **Settings:** the OCR prompt and the image timeout (default 5000 s, the first run of a large local model can be slow) are in *Settings → Generation* and *Translation engine*.
 
 <table>
 <tr>
@@ -87,7 +99,7 @@ Only models from [huggingface.co/istupakov](https://huggingface.co/istupakov?sea
 
 ## Your data
 
-Everything is stored in one folder: `%LOCALAPPDATA%\Txyne` (settings, log, engine, models, voice). Delete it to remove all traces. Texts are never uploaded. The only internet traffic is downloading models/engine and checking for updates.
+Everything is stored in one folder: `%LOCALAPPDATA%\Txyne` (settings `config.toml`, log `txyne.log`, engine, models, voice). The log can be opened from *About → Log*. Delete it to remove all traces. Texts are never uploaded. The only internet traffic is downloading models/engine and checking for updates.
 
 ## For your company: your own name, logo and colour
 
@@ -125,7 +137,7 @@ Rust · [egui](https://github.com/emilk/egui) · [llama.cpp](https://github.com/
 
 ## Roadmap
 
-* Translate PDF and DOCX files
+* Translate documents while keeping their layout (DOCX, PDF and others)
 * Czech and German user interface
 * Signed `exe` (no Windows warning)
 
