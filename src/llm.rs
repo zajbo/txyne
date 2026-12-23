@@ -36,14 +36,6 @@ pub fn join(base: &str, path: &str) -> String {
 }
 
 /// Runs in a worker thread; sends events until Done/Error.
-pub fn stream(req: Request, tx: Sender<LlmEvent>, cancel: Arc<AtomicBool>, wake: impl Fn()) {
-    let r = run(&req, &tx, &cancel, &wake, true);
-    if let Err(e) = r {
-        let _ = tx.send(LlmEvent::Error(e.to_string()));
-    }
-    wake();
-}
-
 /// Streams one request. Tokens go to `tx` as they arrive. With `finish` the closing `Done`
 /// event is sent too; otherwise the caller sends it. Returns (tokens per second, tokens).
 fn run(
@@ -149,7 +141,8 @@ fn run(
     let tokens = server_tokens.unwrap_or(count);
     if finish {
         let _ = tx.send(LlmEvent::Done { tokens_per_sec: tps, tokens });
-    wake();
+    }
+    Ok((tps, tokens))
 }
 
 /// Longest piece of text sent to the model in one request. Keeps the prompt
@@ -192,61 +185,6 @@ pub fn translate_chunks(
                 let _ = tx.send(LlmEvent::Error(e.to_string()));
                 wake();
                 return;
-            }
-        }
-    }
-    let _ = tx.send(LlmEvent::Done { tokens_per_sec: tps, tokens });
-    }
-    Ok((tps, tokens))
-}
-
-/// Longest piece of text sent to the model in one request. Keeps the prompt
-/// plus the translation well inside the context size (8192 tokens by default).
-pub const CHUNK_CHARS: usize = 3000;
-
-/// Translates `text` piece by piece and streams the result as one translation.
-/// Pieces are separated by a blank line; the final `Done` carries the totals.
-pub fn translate_chunks(
-    template: Request,
-    text: &str,
-    tx: Sender<LlmEvent>,
-    cancel: Arc<AtomicBool>,
-    wake: impl Fn() + Clone,
-) {
-    let mut tokens = 0u64;
-    let mut tps = 0.0;
-    for (k, chunk) in split_chunks(text, CHUNK_CHARS).into_iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        if k > 0 {
-            let _ = tx.send(LlmEvent::Token("\n\n".into()));
-            wake();
-        }
-        let req = Request {
-            base_url: template.base_url.clone(),
-            api_key: template.api_key.clone(),
-            model: template.model.clone(),
-            system: template.system.clone(),
-            user: chunk,
-            temperature: template.temperature,
-        };
-        let (piece_tx, piece_rx) = std::sync::mpsc::channel();
-        stream(req, piece_tx, cancel.clone(), wake.clone());
-        for ev in piece_rx.try_iter() {
-            match ev {
-                LlmEvent::Done { tokens_per_sec, tokens: t } => {
-                    tps = tokens_per_sec;
-                    tokens += t;
-                }
-                LlmEvent::Error(e) => {
-                    let _ = tx.send(LlmEvent::Error(e));
-                    wake();
-                    return;
-                }
-                other => {
-                    let _ = tx.send(other);
-                }
             }
         }
     }
