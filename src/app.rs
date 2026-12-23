@@ -994,7 +994,7 @@ impl TxyneApp {
         if let Some(repo) = crate::models::repo_of(&model) {
             let running = self.downloads.iter().any(|(r, p)| *r == repo && !p.finished.load(Ordering::Relaxed));
             if !running {
-                self.start_model_download(repo, model);
+                self.start_projector_download(repo, model);
             }
         }
     }
@@ -1039,7 +1039,9 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
         let fetch_err = if api { self.api_models.lock().unwrap().clone().err() } else { None };
         ui.label("OCR/Vision Model");
         ui.horizontal(|ui| {
-            let shown = if self.cfg.image_model.is_empty() { "same as translation model".to_string() } else { self.cfg.image_model.clone() };
+            // In local mode a name left over from API mode is not a model: it counts as "not chosen".
+            let chosen = if api || models.contains(&self.cfg.image_model) { self.cfg.image_model.clone() } else { String::new() };
+            let shown = if chosen.is_empty() { "same as translation model".to_string() } else { chosen.clone() };
             let mut picked = false;
             egui::ComboBox::from_id_salt("ocr_model").width(340.0).selected_text(shown).show_ui(ui, |ui| {
                 if ui.selectable_label(self.cfg.image_model.is_empty(), "same as translation model").clicked() {
@@ -1056,21 +1058,21 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
             if picked && !api {
                 self.fetch_projector_if_missing();
             }
-            if !api && !self.cfg.image_model.is_empty() && crate::models::mmproj_for(&self.cfg.image_model).is_none() {
-                let repo = crate::models::repo_of(&self.cfg.image_model);
-                let download = repo.as_ref().and_then(|r| self.downloads.iter().rev().find(|(x, _)| x == r).map(|(_, p)| p.clone()));
-                match download {
-                    Some(p) if !p.finished.load(Ordering::Relaxed) => bar(ui, p.fraction(), 220.0, p.label()),
-                    Some(p) if p.error().is_some() => {
-                        err_label(ui, format!("Projector download failed: {}", p.error().unwrap_or_default()));
-                    }
-                    _ if repo.is_some() => {
-                        ui.label(RichText::new("no projector (mmproj) for this model").small().color(Color32::LIGHT_RED))
-                            .on_hover_text("The model's repository may not offer one, so it cannot read images. Choose a vision model.");
-                    }
-                    _ => {
-                        ui.label(RichText::new("no projector, source unknown").small().color(Color32::LIGHT_RED))
-                            .on_hover_text("This model was copied in by hand or downloaded by an older version. Download it again in the Models tab (a finished model file is not fetched twice), or put its mmproj-*.gguf into the models folder.");
+            if !api && !chosen.is_empty() && !picked {
+                if crate::models::mmproj_for(&chosen).is_some() {
+                    ui.label(RichText::new("✔ vision projector ready").weak().small());
+                } else {
+                    let repo = crate::models::repo_of(&chosen);
+                    let download = repo.as_ref().and_then(|r| self.downloads.iter().rev().find(|(x, _)| x == r).map(|(_, p)| p.clone()));
+                    match download {
+                        Some(p) if !p.finished.load(Ordering::Relaxed) => bar(ui, p.fraction(), 220.0, p.label()),
+                        Some(p) if p.error().is_some() => {
+                            err_label(ui, format!("Projector download failed: {}", p.error().unwrap_or_default()));
+                        }
+                        _ => {
+                            ui.label(RichText::new("cannot read images: no vision projector").small().color(Color32::LIGHT_RED))
+                                .on_hover_text("Choose a vision (VL) model. If this is one, pick it again to download its mmproj, or put a file named mmproj-<model name>.gguf into the models folder.");
+                        }
                     }
                 }
             }
@@ -1430,7 +1432,7 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                                 let vision = s.repo.to_lowercase().contains("vl") || s.repo.to_lowercase().contains("vision");
                                 if vision && models::mmproj_for(&f).is_none() && !downloading {
                                     if ui.small_button("⬇ Vision projector").on_hover_text("Downloads the mmproj file of this model").clicked() {
-                                        self.start_model_download(s.repo.clone(), "Q4_K_M".into());
+                                        self.start_projector_download(s.repo.clone(), f.clone());
                                     }
                                 }
                             } else if downloading {
@@ -1615,13 +1617,24 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
         self.ctx_cache = None;
     }
 
+    /// Downloads only the vision projector of an installed model.
+    fn start_projector_download(&mut self, repo: String, model: String) {
+        let r = repo.clone();
+        self.start_download(repo, move |p| models::download_projector(r, model, p));
+    }
+
     fn start_model_download(&mut self, repo: String, pattern: String) {
+        let r = repo.clone();
+        self.start_download(repo, move |p| models::download_model(r, pattern, p));
+    }
+
+    fn start_download(&mut self, repo: String, job: impl FnOnce(Arc<Progress>) + Send + 'static) {
         let p = Progress::new("Starting…");
         self.downloads.push((repo.clone(), p.clone()));
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let p2 = p.clone();
-            let h = std::thread::spawn(move || models::download_model(repo, pattern, p2));
+            let h = std::thread::spawn(move || job(p2));
             while !h.is_finished() {
                 ctx.request_repaint();
                 std::thread::sleep(Duration::from_millis(250));
@@ -2515,7 +2528,11 @@ fn read_document(path: &std::path::Path, cfg: &crate::config::Config, engine: &c
 /// Where images are read: the API endpoint, or the own engine that also translates.
 /// The OCR model is used when set; otherwise the translation model.
 fn ocr_endpoint(cfg: &crate::config::Config, engine: &crate::engine::Engine) -> Result<(String, String, String), String> {
-    let chosen = cfg.image_model.clone();
+    let mut chosen = cfg.image_model.clone();
+    if cfg.backend == Backend::Local && !chosen.is_empty() && !crate::config::models_dir().join(&chosen).is_file() {
+        log::info!("OCR model {chosen} is not a local file; using the translation model");
+        chosen.clear();
+    }
     match cfg.backend {
         Backend::Api => {
             let model = if chosen.is_empty() { cfg.api_model.clone() } else { chosen };
@@ -2530,7 +2547,7 @@ fn ocr_endpoint(cfg: &crate::config::Config, engine: &crate::engine::Engine) -> 
                 ocr_cfg.local_model = chosen.clone();
                 ocr_cfg.mmproj_file = crate::models::mmproj_for(&chosen).ok_or_else(|| {
                     format!(
-                        "No vision projector (mmproj-*.gguf) for {chosen}. Download the model again in the Models tab, or put the mmproj file from the same model page into {}.",
+                        "{chosen} cannot read images: it has no vision projector. Choose a vision (VL) model in Settings › OCR/Vision Model. (If it is a VL model, pick it there again to download its mmproj, or put mmproj-<model name>.gguf into {}.)",
                         crate::models::models_dir_path().display()
                     )
                 })?;

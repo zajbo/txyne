@@ -90,57 +90,118 @@ pub fn hf_resolve(repo: &str, pattern: &str) -> anyhow::Result<Vec<(String, u64)
     Ok(files)
 }
 
-/// The repo's `mmproj-*.gguf` that goes with `model_file`, if the repo has one.
-fn hf_mmproj(repo: &str, model_file: &str) -> anyhow::Result<Option<(String, u64)>> {
-    let url = format!("https://huggingface.co/api/models/{repo}/tree/main?recursive=true");
-    let mut resp = download::agent().get(&url).call().map_err(|e| anyhow::anyhow!("{e}"))?;
-    let v: serde_json::Value = resp.body_mut().read_json()?;
+/// The name a downloaded projector is saved under, so it is tied to its model even when the
+/// repository calls it just `mmproj-F16.gguf`.
+fn projector_file_name(model_file: &str) -> String {
+    let stem = model_file.strip_suffix(".gguf").unwrap_or(model_file);
+    let stem = match stem.find("-00001-of-") {
+        Some(i) => &stem[..i],
+        None => stem,
+    };
+    format!("mmproj-{stem}.gguf")
+}
+
+/// Picks the projector for `model_file` among a repository's files: most name parts in common,
+/// then f16 before bf16 before anything else. Generic names (`mmproj-F16.gguf`) count too,
+/// because they belong to the repository's model.
+fn pick_remote_projector(files: &[(String, u64)], model_file: &str) -> Option<(String, u64)> {
     let want = name_tokens(model_file);
-    let mut best: Option<(usize, String, u64)> = None;
-    for f in v.as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
-        let Some(p) = f["path"].as_str() else { continue };
-        let name = p.rsplit('/').next().unwrap_or(p);
-        if !is_mmproj(name) {
-            continue;
+    files
+        .iter()
+        .filter(|(p, _)| is_mmproj(p.rsplit('/').next().unwrap_or(p)))
+        .max_by_key(|(p, _)| {
+            let name = p.rsplit('/').next().unwrap_or(p).to_lowercase();
+            let precision = if name.contains("bf16") { 1 } else if name.contains("f16") { 2 } else { 0 };
+            (name_tokens(&name).intersection(&want).count(), precision)
+        })
+        .cloned()
+}
+
+/// Every file of a Hugging Face repository, with sizes.
+fn hf_files(repo: &str) -> anyhow::Result<Vec<(String, u64)>> {
+    let url = format!("https://huggingface.co/api/models/{repo}/tree/main?recursive=true");
+    let mut resp = download::agent().get(&url).call().map_err(|e| anyhow::anyhow!("{repo}: {e}"))?;
+    let v: serde_json::Value = resp.body_mut().read_json()?;
+    Ok(v.as_array()
+        .ok_or_else(|| anyhow::anyhow!("unexpected answer from Hugging Face for {repo}"))?
+        .iter()
+        .filter_map(|f| {
+            let p = f["path"].as_str()?;
+            let size = f["lfs"]["size"].as_u64().or(f["size"].as_u64()).unwrap_or(0);
+            Some((p.to_string(), size))
+        })
+        .collect())
+}
+
+/// Fetches one repository file into the models folder as `dest_name`, unless it is already there.
+fn fetch_file(repo: &str, path: &str, dest_name: &str, p: &Arc<Progress>, base: u64) -> anyhow::Result<()> {
+    let dest = models_dir().join(dest_name);
+    if dest.exists() {
+        log::info!("download: {dest_name} is already here");
+        return Ok(());
+    }
+    log::info!("download: {path} from {repo} -> {dest_name}");
+    p.set_label(&format!("Downloading {dest_name}"));
+    let url = format!("https://huggingface.co/{repo}/resolve/main/{path}");
+    download::download(&url, &dest, p, base)?;
+    log::info!("download: {dest_name} finished");
+    Ok(())
+}
+
+fn finish_download(what: &str, r: anyhow::Result<()>, p: &Progress) {
+    match r {
+        Ok(()) => {
+            p.set_label("Done");
+            p.finished.store(true, Ordering::Relaxed);
         }
-        let size = f["lfs"]["size"].as_u64().or(f["size"].as_u64()).unwrap_or(0);
-        let score = name_tokens(name).intersection(&want).count();
-        if score >= 2 && best.as_ref().is_none_or(|(s, _, _)| score > *s) {
-            best = Some((score, p.to_string(), size));
+        Err(e) => {
+            log::error!("download of {what} failed: {e:#}");
+            p.fail(e);
         }
     }
-    Ok(best.map(|(_, p, s)| (p, s)))
+}
+
+/// Fetches only the vision projector of an already downloaded model.
+pub fn download_projector(repo: String, model_file: String, p: Arc<Progress>) {
+    let r = (|| -> anyhow::Result<()> {
+        log::info!("vision projector: looking in {repo} for {model_file}");
+        p.set_label(&format!("Looking for the vision projector in {repo}…"));
+        let Some((path, size)) = pick_remote_projector(&hf_files(&repo)?, &model_file) else {
+            anyhow::bail!("{repo} has no mmproj file, so this model cannot read images. Choose a vision (VL) model.");
+        };
+        p.total.store(size, Ordering::Relaxed);
+        fetch_file(&repo, &path, &projector_file_name(&model_file), &p, 0)
+    })();
+    finish_download(&format!("the vision projector from {repo}"), r, &p);
 }
 
 /// Download a model (all shards) and its vision projector when the repo has one. Runs on a worker thread.
 pub fn download_model(repo: String, pattern: String, p: Arc<Progress>) {
     let r = (|| -> anyhow::Result<()> {
+        log::info!("download: model {repo} ({pattern})");
         p.set_label(&format!("Resolving {repo}…"));
-        let mut files = hf_resolve(&repo, &pattern)?;
-        let main_name = files.first().map(|f| f.0.rsplit('/').next().unwrap_or(&f.0).to_string());
-        if let Some(first) = files.first() {
-            let main = first.0.rsplit('/').next().unwrap_or(&first.0).to_string();
-            match hf_mmproj(&repo, &main) {
-                Ok(Some(mm)) => files.push(mm),
-                Ok(None) => {}
-                Err(e) => log::info!("vision projector lookup for {repo} failed: {e}"),
+        // (path in the repository, size, file name in the models folder)
+        let mut files: Vec<(String, u64, String)> = hf_resolve(&repo, &pattern)?
+            .into_iter()
+            .map(|(path, size)| {
+                let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                (path, size, name)
+            })
+            .collect();
+        let main_name = files.first().map(|f| f.2.clone());
+        if let Some(main) = &main_name {
+            match hf_files(&repo) {
+                Ok(all) => match pick_remote_projector(&all, main) {
+                    Some((path, size)) => files.push((path, size, projector_file_name(main))),
+                    None => log::info!("download: {repo} has no vision projector (text-only model)"),
+                },
+                Err(e) => log::error!("download: looking for a vision projector failed: {e:#}"),
             }
         }
-        let total: u64 = files.iter().map(|f| f.1).sum();
-        p.total.store(total, Ordering::Relaxed);
+        p.total.store(files.iter().map(|f| f.1).sum(), Ordering::Relaxed);
         let mut base = 0;
-        for (path, size) in &files {
-            let fname = path.rsplit('/').next().unwrap_or(path);
-            // A finished file is never downloaded twice; a partial one is kept as .part until complete.
-            let dest = models_dir().join(fname);
-            if dest.exists() {
-                p.set_label(&format!("{fname} is already here"));
-                base += size;
-                continue;
-            }
-            p.set_label(&format!("Downloading {fname}"));
-            let url = format!("https://huggingface.co/{repo}/resolve/main/{path}");
-            download::download(&url, &dest, &p, base)?;
+        for (path, size, name) in &files {
+            fetch_file(&repo, path, name, &p, base)?;
             base += size;
         }
         // Remember where the model came from, so its vision projector can be fetched later.
@@ -149,13 +210,7 @@ pub fn download_model(repo: String, pattern: String, p: Arc<Progress>) {
         }
         Ok(())
     })();
-    match r {
-        Ok(()) => {
-            p.set_label("Done");
-            p.finished.store(true, Ordering::Relaxed);
-        }
-        Err(e) => p.fail(e),
-    }
+    finish_download(&repo, r, &p);
 }
 
 pub struct LocalModel {
@@ -216,6 +271,11 @@ pub fn mmproj_for(model_file: &str) -> Option<String> {
 
 /// Pure part of `mmproj_for`: the projector name among `names` that best matches `model_file`.
 fn best_projector<'a>(model_file: &str, names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let names: Vec<&str> = names.collect();
+    let own = projector_file_name(model_file);
+    if let Some(n) = names.iter().copied().find(|n| n.eq_ignore_ascii_case(&own)) {
+        return Some(n);
+    }
     let want = name_tokens(model_file);
     let mut best: Option<(usize, &str)> = None;
     for name in names {
@@ -240,6 +300,20 @@ mod projector_tests {
         let pick = |m: &str| best_projector(m, files.iter().copied());
         assert_eq!(pick("Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf"), Some("mmproj-Qwen2.5-VL-7B-Instruct-f16.gguf"));
         assert_eq!(pick("Qwen2.5-VL-3B-Instruct-Q8_0.gguf"), Some("mmproj-Qwen2.5-VL-3B-Instruct-f16.gguf"));
+    }
+
+    #[test]
+    fn generic_projector_name_in_a_repo_is_found_and_saved_per_model() {
+        let repo = vec![
+            ("Qwen3-VL-8B-Instruct-Q4_K_M.gguf".to_string(), 5),
+            ("mmproj-BF16.gguf".to_string(), 2),
+            ("mmproj-F16.gguf".to_string(), 1),
+        ];
+        let model = "Qwen3-VL-8B-Instruct-Q4_K_M.gguf";
+        assert_eq!(super::pick_remote_projector(&repo, model), Some(("mmproj-F16.gguf".to_string(), 1)));
+        let saved = super::projector_file_name(model);
+        assert_eq!(best_projector(model, [saved.as_str()].into_iter()), Some(saved.as_str()));
+        assert_eq!(super::pick_remote_projector(&repo[..1], model), None);
     }
 
     #[test]
