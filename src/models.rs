@@ -130,9 +130,16 @@ pub fn download_model(repo: String, pattern: String, p: Arc<Progress>) {
         let mut base = 0;
         for (path, size) in &files {
             let fname = path.rsplit('/').next().unwrap_or(path);
+            // A finished file is never downloaded twice; a partial one is kept as .part until complete.
+            let dest = models_dir().join(fname);
+            if dest.exists() {
+                p.set_label(&format!("{fname} is already here"));
+                base += size;
+                continue;
+            }
             p.set_label(&format!("Downloading {fname}"));
             let url = format!("https://huggingface.co/{repo}/resolve/main/{path}");
-            download::download(&url, &models_dir().join(fname), &p, base)?;
+            download::download(&url, &dest, &p, base)?;
             base += size;
         }
         Ok(())

@@ -1370,9 +1370,16 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                                 if self.cfg.local_model == f {
                                     ui.label("✔ in use");
                                 } else if ui.button("Use").clicked() {
-                                    self.cfg.local_model = f;
+                                    self.cfg.local_model = f.clone();
                                     self.cfg.backend = Backend::Local;
                                     self.save();
+                                }
+                                // A vision model without its projector: fetch it from the same repo.
+                                let vision = s.repo.to_lowercase().contains("vl") || s.repo.to_lowercase().contains("vision");
+                                if vision && models::mmproj_for(&f).is_none() && !downloading {
+                                    if ui.small_button("⬇ Vision projector").on_hover_text("Downloads the mmproj file of this model").clicked() {
+                                        self.start_model_download(s.repo.clone(), "Q4_K_M".into());
+                                    }
                                 }
                             } else if downloading {
                                 ui.label("downloading…");
