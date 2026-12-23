@@ -7,7 +7,7 @@
 ### InterGalactic Multi-Purpose-Entity Know-It-All.
 ### Ví všechno → jako váš Tchyne
 
-**Malý pomocník, který běží přímo ve vašem počítači. Zatím umí překládat a převádět řeč na text.**
+**Malý pomocník, který běží přímo ve vašem počítači. Zatím umí překládat, číst dokumenty a obrázky a převádět řeč na text.**
 Označte text kdekoli, stiskněte **Ctrl+Alt+T** a přečtěte si překlad. Nic se neposílá na internet.
 
 [**⬇ Stáhnout pro Windows**](https://github.com/zajbo/txyne/releases/latest) · [English](README.md) · [Logo a barvy firmy](docs/BRANDING.cs.md) · [Sestavení programu](docs/BUILD.cs.md)
@@ -26,6 +26,7 @@ Překládá pomocí umělé inteligence, která běží **ve vašem počítači*
 * ✍️ **Psaní, vkládání nebo mluvení** – klikněte na mikrofon, mluvte, klikněte znovu a text se objeví (čeština, slovenština, angličtina, němčina a další).
 * 🔎 **Pozná jazyk** – zaškrtněte *Auto-detect*. Český text jde do angličtiny, všechno ostatní do češtiny (dvojici si nastavíte).
 * ⌨️ **Jedna zkratka** – označte text v libovolném programu, stiskněte `Ctrl+Alt+T` a objeví se překlad.
+* 📄 **Dokumenty a obrázky** – vložte soubor a Txyne přečte PDF, DOCX, ODT, EPUB, RTF, HTML, TXT, MD, CSV, JSON, SRT/VTT a obrázky (PNG, JPG, WEBP, GIF, BMP), a přeloží text. Skeny čte vizuální model (viz níže).
 * 🔔 **Upozornění**, až bude dlouhý překlad hotový.
 * 🧠 **Pomůže vybrat model** – změří váš počítač a doporučí nejlepší bezplatné překladové modely.
 * 📊 **Stavový řádek** – použitý model, rychlost, volná paměť a čas posledního překladu.
@@ -54,7 +55,18 @@ Překládá pomocí umělé inteligence, která běží **ve vašem počítači*
 | Přeložit text z jiného programu | Označit ho tam, stisknout **Ctrl+Alt+T** |
 | Mluvit místo psaní | Kliknout na **🎤 Click to talk**, mluvit, kliknout znovu |
 | Vybrat cílový jazyk | Seznam vedle šipek (*Smart* = automaticky) |
-| Schovat okno | **Esc**. Ukončení: zavřít okno nebo ikona v liště |
+| Přečíst text z obrázku nebo skenu | Vložit soubor, nebo ho vybrat ze seznamu. Čte ho **model OCR/Vision** |
+| Schovat okno | **Esc** (okno se minimalizuje). Ukončení: zavřít okno nebo ikona v liště |
+
+## Dokumenty, obrázky a skeny
+
+* **Formáty:** PDF, DOCX, ODT, EPUB, RTF, HTML, TXT, MD, CSV, JSON, SRT, VTT a obrázky PNG, JPG, WEBP, GIF, BMP (každý až 15 MB).
+* **Text se čte přímo** z dokumentů s textovou vrstvou. Soubory bez textu (skeny, fotky) jdou do **modelu OCR/Vision**.
+* **Naskenovaná PDF:** každá stránka s obrázkem se přečte vizuálním modelem v pořadí stránek. Tabulky zůstanou tabulkami (Markdown).
+* **Výběr modelu:** v *Settings → Translation engine → OCR/Vision Model*, nebo v rozbalovacím seznamu vlevo od **Translate**. Prázdné pole znamená „stejný jako překladový model“, což funguje jen tehdy, když model umí vidět obrázky.
+* **Lokální engine:** model OCR potřebuje svůj vision projector (soubor `mmproj`). Txyne ho stáhne spolu s modelem. Doporučené: `ornith-ai/Ornith-1.5-9B-GGUF:Q4_K_M` nebo `empero-ai/Qwythos-9B-v2-GGUF:Q4_K_M`. Modely jen pro text (např. Hy-MT3) obrázky nečtou.
+* **Omezení:** text nakreslený jako vektorová grafika bez textové vrstvy, skeny ve formátu CCITT a JPEG 2000 se nečtou. PDF s částí textu a částí skenů se čte jen podle textové vrstvy; obrázky se použijí, jen když PDF žádný text neobsahuje.
+* **Nastavení:** prompt pro OCR a časový limit (výchozí 5000 s; první spuštění velkého lokálního modelu může být pomalé) jsou v *Settings → Generation* a *Translation engine*.
 
 ## Aktualizace a návrat zpět
 
@@ -76,7 +88,7 @@ Fungují jen modely z [huggingface.co/istupakov](https://huggingface.co/istupako
 
 ## Vaše data
 
-Vše je ve dvou složkách: `%LOCALAPPDATA%\Txyne` (engine, modely) a `%APPDATA%\Txyne` (nastavení). Smažete je a po programu nic nezůstane. Texty se nikam neposílají. Internet se používá jen ke stažení modelů a enginu a ke kontrole aktualizací.
+Vše je v jedné složce: `%LOCALAPPDATA%\Txyne` (nastavení `config.toml`, log `txyne.log`, engine, modely, hlas). Log otevřete v *About → Log*. Smažete ji a po programu nic nezůstane. Texty se nikam neposílají. Internet se používá jen ke stažení modelů a enginu a ke kontrole aktualizací.
 
 ## Pro firmu: vlastní jméno, logo a barva
 

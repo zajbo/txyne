@@ -1,4 +1,4 @@
-//! Persistent configuration (TOML in %APPDATA%\Txyne\config.toml) and data paths.
+//! Persistent configuration (TOML in %LOCALAPPDATA%\Txyne\config.toml) and data paths.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -8,6 +8,10 @@ pub const APP_NAME: &str = "Txyne";
 pub const DEFAULT_PROMPT: &str = "You are a professional translator. Translate the user's text from {source} to {target}. \
 Preserve meaning, tone, formatting, line breaks, names and numbers. \
 Output only the translation: no explanations, no notes, no quotes.";
+
+pub const DEFAULT_IMAGE_PROMPT: &str = "Read all the text in this image exactly as written, in its original language, \
+keeping line breaks and reading order. Output only the text: no description, no comments, no translation. \
+If there is no text, output nothing.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Backend {
@@ -66,6 +70,15 @@ pub struct Config {
     pub api_model: String,
     pub temperature: f32,
     pub system_prompt: String,
+    /// Vision model for reading images (OCR), taken from the API endpoint above.
+    pub image_model: String,
+    /// Instruction sent with every image.
+    pub image_prompt: String,
+    /// Seconds to wait for the model's answer to one image (slow CPUs need a lot).
+    pub image_timeout_s: u32,
+    /// Vision projector (`mmproj-*.gguf`) for an OCR run. Set only on a copy of the config, never saved.
+    #[serde(skip)]
+    pub mmproj_file: String,
 
     // --- local engine ---
     pub engine_variant: EngineVariant,
@@ -117,6 +130,10 @@ impl Default for Config {
             api_model: String::new(),
             temperature: 0.2,
             system_prompt: DEFAULT_PROMPT.into(),
+            image_model: String::new(),
+            image_prompt: DEFAULT_IMAGE_PROMPT.into(),
+            image_timeout_s: 5000,
+            mmproj_file: String::new(),
             engine_variant: EngineVariant::Cpu,
             local_model: String::new(),
             ctx_size: 8192,
@@ -140,6 +157,7 @@ impl Default for Config {
 
 impl Config {
     pub fn load() -> Self {
+        migrate_old_config();
         let cfg: Self = std::fs::read_to_string(config_file())
             .ok()
             .and_then(|s| toml::from_str::<Self>(&s).ok())
@@ -160,11 +178,19 @@ impl Config {
     }
 }
 
+/// Settings file: in the data folder, next to the engine, models, voice and log.
 fn config_file() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(APP_NAME)
-        .join("config.toml")
+    data_dir().join("config.toml")
+}
+
+/// Older versions kept the settings in %APPDATA%\Txyne. If that file exists and the new one does not,
+/// it is copied over once. The old file is left in place.
+fn migrate_old_config() {
+    let old = dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join(APP_NAME).join("config.toml");
+    let new = config_file();
+    if !new.exists() && old.is_file() && std::fs::copy(&old, &new).is_ok() {
+        log::info!("settings copied from {} to {}", old.display(), new.display());
+    }
 }
 
 /// %LOCALAPPDATA%\Txyne

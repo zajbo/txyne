@@ -71,7 +71,13 @@ impl Engine {
         }
         let exe = server_exe(cfg.engine_variant)
             .ok_or_else(|| anyhow::anyhow!("Engine not installed – click 'Install engine' in Settings."))?;
-        let sig = format!("{}|{}|{}|{:?}", cfg.local_model, cfg.ctx_size, cfg.threads, cfg.engine_variant);
+        let mmproj_path = (!cfg.mmproj_file.is_empty()).then(|| models_dir().join(&cfg.mmproj_file));
+        if let Some(mm) = &mmproj_path {
+            if !mm.exists() {
+                anyhow::bail!("Vision projector file not found: {}", mm.display());
+            }
+        }
+        let sig = format!("{}|{}|{}|{:?}|{}", cfg.local_model, cfg.ctx_size, cfg.threads, cfg.engine_variant, cfg.mmproj_file);
         let root = format!("http://127.0.0.1:{}", cfg.port);
 
         let mut inner = self.inner.lock().unwrap();
@@ -98,7 +104,11 @@ impl Engine {
         };
         let mut cmd = Command::new(&exe);
         cmd.current_dir(exe.parent().unwrap())
-            .arg("-m").arg(&model_path)
+            .arg("-m").arg(&model_path);
+        if let Some(mm) = &mmproj_path {
+            cmd.arg("--mmproj").arg(mm);
+        }
+        cmd
             .args(["--host", "127.0.0.1", "--port", &cfg.port.to_string()])
             .args(["-c", &cfg.ctx_size.to_string()])
             .args(["-t", &threads.to_string()])
@@ -121,7 +131,9 @@ impl Engine {
 
     fn wait_ready(&self, root: &str, model: &str) -> anyhow::Result<()> {
         let t = Instant::now();
-        while t.elapsed() < Duration::from_secs(300) {
+        // Large models on slow CPUs and disks can take many minutes to load. The loop still stops
+        // at once when llama-server exits, so a long limit only matters when loading is slow.
+        while t.elapsed() < Duration::from_secs(1800) {
             if llm::health(root) {
                 self.set_state(EngineState::Ready(model.to_string()));
                 return Ok(());
@@ -132,6 +144,7 @@ impl Engine {
                     if let Ok(Some(status)) = c.try_wait() {
                         inner.child = None;
                         let msg = format!("llama-server exited ({status}) – model too big or not compatible?");
+                        log::error!("engine: {msg}");
                         self.set_state(EngineState::Error(msg.clone()));
                         anyhow::bail!(msg);
                     }
@@ -141,8 +154,9 @@ impl Engine {
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        self.set_state(EngineState::Error("timeout while loading model".into()));
-        anyhow::bail!("timeout while loading model")
+        log::error!("engine: model did not load within 30 min");
+        self.set_state(EngineState::Error("timeout while loading model (30 min)".into()));
+        anyhow::bail!("timeout while loading model (30 min)")
     }
 
     pub fn touch(&self) {

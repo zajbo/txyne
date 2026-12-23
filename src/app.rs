@@ -28,6 +28,8 @@ pub enum AppEvent {
 const DEFAULT_MODEL: &str = "tencent/Hy-MT3-7B-GGUF:Q4_K_M";
 /// Recommended larger model, shown as a hint under the download box.
 const RECOMMENDED_LARGE: &str = "tencent/Hy-MT3-30B-A3B-GGUF:Q4_K_M";
+/// Vision models (with mmproj) suggested for reading images.
+const RECOMMENDED_OCR: [&str; 2] = ["ornith-ai/Ornith-1.5-9B-GGUF:Q4_K_M", "empero-ai/Qwythos-9B-v2-GGUF:Q4_K_M"];
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
@@ -96,6 +98,8 @@ pub struct TxyneApp {
     doc_rx: Receiver<DocRead>,
     /// File name of the document currently shown in the input field.
     doc_name: Option<String>,
+    /// Source of the last document read or shown. Save suggests its name, also after Clear or pasted text.
+    last_source: Option<std::path::PathBuf>,
 
     // engine & resources
     engine: Arc<Engine>,
@@ -234,6 +238,7 @@ impl TxyneApp {
             doc_tx,
             doc_rx,
             doc_name: None,
+            last_source: None,
             engine: Engine::new(),
             sys: sysinfo::System::new().ok(),
             last_sys: Instant::now() - Duration::from_secs(10),
@@ -336,6 +341,7 @@ impl TxyneApp {
         for path in paths {
             let id = self.next_doc_id;
             self.next_doc_id += 1;
+            self.last_source = Some(path.clone());
             if single {
                 self.pending_select = Some(id);
             }
@@ -355,17 +361,29 @@ impl TxyneApp {
     fn spawn_read(&self, ctx: &egui::Context, id: u64, path: std::path::PathBuf) {
         let tx = self.doc_tx.clone();
         let ctx = ctx.clone();
+        let cfg = self.cfg.clone();
+        let engine = self.engine.clone();
         std::thread::spawn(move || {
-            let result = crate::docs::read_text(&path).map_err(|e| e.to_string());
+            let result = read_document(&path, &cfg, &engine);
             let _ = tx.send(DocRead { id, result });
             ctx.request_repaint();
         });
     }
 
     /// Saves the translation on screen. For one queued document the file goes next to its source.
+    /// Empties the input, output and file name, as the Clear button does.
+    fn clear_input(&mut self) {
+        self.input.clear();
+        self.output.clear();
+        self.doc_name = None;
+        self.error = None;
+    }
+
     fn save_current_translation(&mut self) {
+        // One queued document: its own name. Otherwise (typed or pasted text) the last document's name.
         let source = match self.queue.as_slice() {
             [only] => only.source.clone(),
+            [] => self.last_source.clone().unwrap_or_else(|| std::path::PathBuf::from("translation")),
             _ => std::path::PathBuf::from(self.doc_name.clone().unwrap_or_else(|| "translation".into())),
         };
         let text = self.output.clone();
@@ -386,10 +404,7 @@ impl TxyneApp {
         self.doc_name = Some(d.name.clone());
         self.error = None;
         self.selected = Some(i);
-        self.output_ext = std::path::Path::new(&d.name)
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
+        self.output_ext = output_ext_for(&d.name);
     }
 
     /// Translates queue item `i` by handing its text to the normal translation pipeline.
@@ -399,6 +414,7 @@ impl TxyneApp {
         }
         self.input = self.queue[i].text.clone();
         self.doc_name = Some(self.queue[i].name.clone());
+        self.last_source = Some(self.queue[i].source.clone());
         self.queue[i].status = DocStatus::Translating;
         self.translating = Some(i);
         self.selected = Some(i);
@@ -492,12 +508,7 @@ impl TxyneApp {
         if text.is_empty() || self.busy {
             return;
         }
-        self.output_ext = self
-            .doc_name
-            .as_deref()
-            .and_then(|n| std::path::Path::new(n).extension())
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
+        self.output_ext = output_ext_for(self.doc_name.as_deref().unwrap_or(""));
         self.update_detection();
         // Quick local guess – used as fallback if the model cannot tell.
         let hint = self.detected.as_ref().map(|d| d.code.to_string()).unwrap_or_default();
@@ -613,6 +624,7 @@ impl TxyneApp {
                     self.notify_done();
                 }
                 LlmEvent::Error(e) => {
+                    log::error!("translation failed: {e}");
                     self.error = Some(e);
                     finished = true;
                 }
@@ -876,7 +888,7 @@ impl TxyneApp {
         let avail = ui.available_size();
         let queue_h = if self.queue.is_empty() { 0.0 } else { 36.0 + queue_list_h(self.queue.len()) };
         // The controls row under the input is hidden while the queue is shown.
-        let bottom = if self.queue.is_empty() { 70.0 } else { 40.0 };
+        let bottom = if self.queue.is_empty() { 98.0 } else { 68.0 };
         let pane_h = (avail.y - bottom - queue_h).max(120.0);
         let pane_w = (avail.x - 12.0) / 2.0;
         ui.horizontal_top(|ui| {
@@ -897,30 +909,40 @@ impl TxyneApp {
                         }
                     });
                 });
+                // Clear sits right under the source field, level with Copy/Preview/Save under the translation.
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // With several files listed, "Clear list" is the way to empty them.
+                        let can_clear = self.queue.len() <= 1 && !self.busy;
+                        if ui.add_enabled(can_clear, egui::Button::new("Clear")).clicked() {
+                            self.queue.clear();
+                            self.queue_auto = false;
+                            self.selected = None;
+                            self.clear_input();
+                        }
+                    });
+                });
                 ui.add(
                     egui::Label::new(
-                        RichText::new(format!("Drop a file here to read it: {}.", crate::docs::FORMATS))
+                        RichText::new("Drop a file here to read it.")
                             .weak()
                             .small(),
                     )
                     .wrap(),
-                );
-                if !self.queue.is_empty() {
-                    self.ui_queue(ui);
+                )
+                .on_hover_text(format!("Documents: {}\nImages (OCR): {}", crate::docs::FORMATS, crate::docs::IMAGE_FORMATS));
+                ui.add_space(6.0);
+                // The file name is already visible in the list; "From:" is only for a file that is not listed.
+                if let Some(name) = self.doc_name.as_ref().filter(|_| self.queue.is_empty()) {
+                    ui.add(egui::Label::new(RichText::new(format!("From: {name}")).weak().small()).truncate())
+                        .on_hover_text(name);
                 }
-                if let Some(name) = &self.doc_name {
-                    ui.add(egui::Label::new(RichText::new(format!("From: {name}")).weak().small()).truncate());
-                }
+                ui.add_space(8.0);
                 // With a queue on screen, the controls row comes back once the list is cleared.
                 if self.queue.is_empty() {
                     ui.horizontal(|ui| {
                         self.ui_mic(ui);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Clear").clicked() {
-                                self.input.clear();
-                                self.output.clear();
-                                self.doc_name = None;
-                            }
                             ui.label(RichText::new(format!("{} chars", self.input.chars().count())).weak().small());
                         });
                     });
@@ -959,9 +981,122 @@ impl TxyneApp {
                 });
             });
         });
+        // The file list sits under both panes, so long names get room: 1.2 columns, never past the window.
+        if !self.queue.is_empty() {
+            let width = (pane_w * 1.2).min(ui.available_width());
+            ui.allocate_ui_with_layout(egui::vec2(width, queue_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(width);
+                self.ui_queue(ui);
+            });
+        }
     }
 
     /// List of dropped documents: each one translated separately, with its own Copy and Save.
+    /// Starts the download of the chosen local model's vision projector, when it is missing and its source is known.
+    fn fetch_projector_if_missing(&mut self) {
+        let model = self.cfg.image_model.clone();
+        if crate::models::mmproj_for(&model).is_some() {
+            return;
+        }
+        if let Some(repo) = crate::models::repo_of(&model) {
+            let running = self.downloads.iter().any(|(r, p)| *r == repo && !p.finished.load(Ordering::Relaxed));
+            if !running {
+                self.start_projector_download(repo, model);
+            }
+        }
+    }
+
+    /// Model name shown while OCR runs: the OCR model, or the translation model when none is set.
+    fn ocr_model_label(&self) -> String {
+        let name = if !self.cfg.image_model.is_empty() {
+            self.cfg.image_model.clone()
+        } else if self.cfg.backend == Backend::Api {
+            self.cfg.api_model.clone()
+        } else {
+            self.cfg.local_model.clone()
+        };
+        name.chars().take(40).collect::<String>()
+    }
+
+    /// One prompt editor row of the Generation grid: label, text box, note and Reset on one line.
+fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, default: &str, changed: &mut bool) {
+    ui.label(label);
+    ui.vertical(|ui| {
+        *changed |= ui.add(egui::TextEdit::multiline(text).desired_width(520.0).desired_rows(5)).changed();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(note).weak().small());
+            if ui.small_button("Reset").clicked() {
+                *text = default.to_string();
+                *changed = true;
+            }
+        });
+    });
+    ui.end_row();
+}
+
+/// "OCR/Vision Model" dropdown, one row of the Translation engine grid. Empty = the translation model.
+/// The list comes from the API endpoint, so it is only read in API mode.
+    fn ocr_model_row(&mut self, ui: &mut egui::Ui, changed: &mut bool) {
+        let api = self.cfg.backend == Backend::Api;
+        let models: Vec<String> = if api {
+            self.api_models.lock().unwrap().clone().unwrap_or_default()
+        } else {
+            self.local.iter().map(|m| m.file.clone()).collect()
+        };
+        let fetch_err = if api { self.api_models.lock().unwrap().clone().err() } else { None };
+        ui.label("OCR/Vision Model");
+        ui.horizontal(|ui| {
+            // In local mode a name left over from API mode is not a model: it counts as "not chosen".
+            let chosen = if api || models.contains(&self.cfg.image_model) { self.cfg.image_model.clone() } else { String::new() };
+            let shown = if chosen.is_empty() { "same as translation model".to_string() } else { chosen.clone() };
+            let mut picked = false;
+            egui::ComboBox::from_id_salt("ocr_model").width(340.0).selected_text(shown).show_ui(ui, |ui| {
+                if ui.selectable_label(self.cfg.image_model.is_empty(), "same as translation model").clicked() {
+                    self.cfg.image_model.clear();
+                    *changed = true;
+                }
+                for m in &models {
+                    if ui.selectable_value(&mut self.cfg.image_model, m.clone(), m).changed() {
+                        *changed = true;
+                        picked = true;
+                    }
+                }
+            });
+            if picked && !api {
+                self.fetch_projector_if_missing();
+            }
+            if !api && !chosen.is_empty() && !picked {
+                if crate::models::mmproj_for(&chosen).is_some() {
+                    ui.label(RichText::new("✔ vision projector ready").weak().small());
+                } else {
+                    let repo = crate::models::repo_of(&chosen);
+                    let download = repo.as_ref().and_then(|r| self.downloads.iter().rev().find(|(x, _)| x == r).map(|(_, p)| p.clone()));
+                    match download {
+                        Some(p) if !p.finished.load(Ordering::Relaxed) => bar(ui, p.fraction(), 220.0, p.label()),
+                        Some(p) if p.error().is_some() => {
+                            err_label(ui, format!("Projector download failed: {}", p.error().unwrap_or_default()));
+                        }
+                        _ => {
+                            ui.label(RichText::new("cannot read images: no vision projector").small().color(Color32::LIGHT_RED))
+                                .on_hover_text("Choose a vision (VL) model. If this is one, pick it again to download its mmproj, or put a file named mmproj-<model name>.gguf into the models folder.");
+                        }
+                    }
+                }
+            }
+            if api && ui.small_button("⟳").on_hover_text("Load the model list from the endpoint").clicked() {
+                let (u, k, slot, ctx) = (self.cfg.api_url.clone(), self.cfg.api_key.clone(), self.api_models.clone(), self.ctx.clone());
+                std::thread::spawn(move || {
+                    *slot.lock().unwrap() = crate::llm::list_models(&u, &k).map_err(|e| e.to_string());
+                    ctx.request_repaint();
+                });
+            }
+            if let Some(e) = fetch_err {
+                err_label(ui, e);
+            }
+        });
+        ui.end_row();
+    }
+
     fn ui_queue(&mut self, ui: &mut egui::Ui) {
         let mut action: Option<(usize, QueueAction)> = None;
         let mut translate_all = false;
@@ -992,14 +1127,6 @@ impl TxyneApp {
             .show(ui, |ui| {
                 for (i, d) in self.queue.iter().enumerate() {
                     ui.horizontal(|ui| {
-                        let selected = self.selected == Some(i);
-                        if ui
-                            .add(egui::Button::selectable(selected, RichText::new(&d.name).small()).truncate())
-                            .on_hover_text("Show this file in the panes")
-                            .clicked()
-                        {
-                            action = Some((i, QueueAction::Select));
-                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add_enabled(!self.busy, egui::Button::new("Remove").small()).on_hover_text("Remove from list").clicked() {
                                 action = Some((i, QueueAction::Remove));
@@ -1017,7 +1144,9 @@ impl TxyneApp {
                             }
                             match &d.status {
                                 DocStatus::Reading => {
-                                    ui.label(RichText::new("Reading…").weak().small());
+                                    let ocr = crate::docs::is_image(&d.source);
+                                    let label = if ocr { format!("Doing OCR… ({})", self.ocr_model_label()) } else { "Reading…".to_string() };
+                                    ui.label(RichText::new(label).weak().small());
                                     ui.spinner();
                                 }
                                 DocStatus::ReadFailed(e) | DocStatus::TranslateFailed(e) => {
@@ -1034,6 +1163,19 @@ impl TxyneApp {
                                     ui.label(RichText::new("Done").weak().small());
                                 }
                             }
+                            // The name comes last and takes the space left over: it starts at the left edge,
+                            // is cut with "…" when long, and the full name is in the tooltip.
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.spacing_mut().button_padding.x = 3.0;
+                                let selected = self.selected == Some(i);
+                                if ui
+                                    .add(egui::Button::selectable(selected, RichText::new(&d.name).small()).truncate())
+                                    .on_hover_text(format!("{}\nShow this file in the panes", d.name))
+                                    .clicked()
+                                {
+                                    action = Some((i, QueueAction::Select));
+                                }
+                            });
                         });
                     });
                 }
@@ -1043,6 +1185,8 @@ impl TxyneApp {
         if clear {
             self.queue.clear();
             self.queue_auto = false;
+            self.selected = None;
+            self.clear_input();
         }
         if translate_all {
             self.queue_auto = true;
@@ -1073,7 +1217,10 @@ impl TxyneApp {
             Some((i, QueueAction::Remove)) => {
                 self.queue.remove(i);
                 match self.selected {
-                    Some(sel) if sel == i => self.selected = None,
+                    Some(sel) if sel == i => {
+                        self.selected = None;
+                        self.clear_input();
+                    }
                     Some(sel) if sel > i => self.selected = Some(sel - 1),
                     _ => {}
                 }
@@ -1284,9 +1431,16 @@ impl TxyneApp {
                                 if self.cfg.local_model == f {
                                     ui.label("✔ in use");
                                 } else if ui.button("Use").clicked() {
-                                    self.cfg.local_model = f;
+                                    self.cfg.local_model = f.clone();
                                     self.cfg.backend = Backend::Local;
                                     self.save();
+                                }
+                                // A vision model without its projector: fetch it from the same repo.
+                                let vision = s.repo.to_lowercase().contains("vl") || s.repo.to_lowercase().contains("vision");
+                                if vision && models::mmproj_for(&f).is_none() && !downloading {
+                                    if ui.small_button("⬇ Vision projector").on_hover_text("Downloads the mmproj file of this model").clicked() {
+                                        self.start_projector_download(s.repo.clone(), f.clone());
+                                    }
                                 }
                             } else if downloading {
                                 ui.label("downloading…");
@@ -1320,6 +1474,17 @@ impl TxyneApp {
                     self.custom_repo = RECOMMENDED_LARGE.into();
                 }
                 ui.label(RichText::new("(~19.5 GB, needs more RAM and is slower)").weak().small());
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Recommended for OCR: ").weak().small());
+                for (n, repo) in RECOMMENDED_OCR.iter().enumerate() {
+                    if n > 0 {
+                        ui.label(RichText::new("or").weak().small());
+                    }
+                    if ui.small_button(*repo).clicked() {
+                        self.custom_repo = (*repo).into();
+                    }
+                }
             });
 
             // Active downloads
@@ -1470,13 +1635,24 @@ impl TxyneApp {
         self.ctx_cache = None;
     }
 
+    /// Downloads only the vision projector of an installed model.
+    fn start_projector_download(&mut self, repo: String, model: String) {
+        let r = repo.clone();
+        self.start_download(repo, move |p| models::download_projector(r, model, p));
+    }
+
     fn start_model_download(&mut self, repo: String, pattern: String) {
+        let r = repo.clone();
+        self.start_download(repo, move |p| models::download_model(r, pattern, p));
+    }
+
+    fn start_download(&mut self, repo: String, job: impl FnOnce(Arc<Progress>) + Send + 'static) {
         let p = Progress::new("Starting…");
         self.downloads.push((repo.clone(), p.clone()));
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let p2 = p.clone();
-            let h = std::thread::spawn(move || models::download_model(repo, pattern, p2));
+            let h = std::thread::spawn(move || job(p2));
             while !h.is_finished() {
                 ctx.request_repaint();
                 std::thread::sleep(Duration::from_millis(250));
@@ -1504,16 +1680,23 @@ impl TxyneApp {
                         ui.label("API key");
                         { let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.api_key).password(true).hint_text("optional").desired_width(360.0)); changed |= r.changed() | field_menu(&r, &mut self.cfg.api_key); }
                         ui.end_row();
-                        ui.label("Model");
+                        ui.label("Translation model");
                         ui.horizontal(|ui| {
-                            { let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.api_model).desired_width(240.0)); changed |= r.changed() | field_menu(&r, &mut self.cfg.api_model); }
-                            if ui.button("Fetch list").clicked() {
+                            { let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.api_model).desired_width(340.0)); changed |= r.changed() | field_menu(&r, &mut self.cfg.api_model); }
+                            if ui.small_button("⟳").on_hover_text("Load the model list from the endpoint").clicked() {
                                 let (u, k, slot, ctx) = (self.cfg.api_url.clone(), self.cfg.api_key.clone(), self.api_models.clone(), self.ctx.clone());
                                 std::thread::spawn(move || {
                                     *slot.lock().unwrap() = llm::list_models(&u, &k).map_err(|e| e.to_string());
                                     ctx.request_repaint();
                                 });
                             }
+                        });
+                        ui.end_row();
+                        self.ocr_model_row(ui, &mut changed);
+                        ui.label("OCR timeout");
+                        ui.horizontal(|ui| {
+                            changed |= ui.add(egui::DragValue::new(&mut self.cfg.image_timeout_s).range(30..=36000).suffix(" s")).changed();
+                            ui.label(RichText::new("per image, slow CPUs need more").weak().small());
                         });
                         ui.end_row();
                     });
@@ -1586,7 +1769,7 @@ impl TxyneApp {
                         });
                         ui.end_row();
 
-                        ui.label("Model");
+                        ui.label("Translation model");
                         egui::ComboBox::from_id_salt("lm")
                             .width(360.0)
                             .selected_text(if self.cfg.local_model.is_empty() { "— choose in Models tab —" } else { &self.cfg.local_model })
@@ -1597,6 +1780,7 @@ impl TxyneApp {
                             });
                         ui.end_row();
 
+                        self.ocr_model_row(ui, &mut changed);
                         ui.label("Context size");
                         ui.horizontal(|ui| {
                             let max = self.model_ctx_max().unwrap_or(32768).max(2048);
@@ -1618,6 +1802,12 @@ impl TxyneApp {
                         ui.horizontal(|ui| {
                             changed |= ui.add(egui::Slider::new(&mut self.cfg.keep_alive_min, 0..=240).suffix(" min")).changed();
                             ui.label(RichText::new("0 = until app exits").weak().small());
+                        });
+                        ui.end_row();
+                        ui.label("Timeout");
+                        ui.horizontal(|ui| {
+                            changed |= ui.add(egui::DragValue::new(&mut self.cfg.image_timeout_s).range(30..=36000).suffix(" s")).changed();
+                            ui.label(RichText::new("waiting time for an OCR answer").weak().small());
                         });
                         ui.end_row();
                         ui.label("On exit");
@@ -1657,18 +1847,8 @@ impl TxyneApp {
                 ui.label("Temperature");
                 changed |= ui.add(egui::Slider::new(&mut self.cfg.temperature, 0.0..=1.5).step_by(0.05)).changed();
                 ui.end_row();
-                ui.label("System prompt");
-                ui.vertical(|ui| {
-                    changed |= ui.add(egui::TextEdit::multiline(&mut self.cfg.system_prompt).desired_width(520.0).desired_rows(5)).changed();
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Placeholders: {source} {target}").weak().small());
-                        if ui.small_button("Reset").clicked() {
-                            self.cfg.system_prompt = DEFAULT_PROMPT.into();
-                            changed = true;
-                        }
-                    });
-                });
-                ui.end_row();
+                Self::prompt_editor(ui, "System prompt", &mut self.cfg.system_prompt, "Placeholders: {source} {target}", DEFAULT_PROMPT, &mut changed);
+                Self::prompt_editor(ui, "OCR/Vision prompt", &mut self.cfg.image_prompt, "Sent with every image", crate::config::DEFAULT_IMAGE_PROMPT, &mut changed);
             });
 
             section(ui, "Languages");
@@ -2016,8 +2196,13 @@ impl TxyneApp {
                     ui.end_row();
                 }
             });
+            section(ui, "Log");
+            ui.label(RichText::new(format!("Errors are written to {}", crate::applog::path().display())).weak().small());
+            if ui.button("Open log file").clicked() {
+                let _ = crate::docs::open_file(&crate::applog::path());
+            }
             section(ui, "Readable document formats");
-            ui.label(RichText::new("Drop a file on the Translate tab and its text is loaded into the input field. Everything is read by libraries built into the program, so nothing is downloaded.").weak().small());
+            ui.label(RichText::new("Drop a file on the Translate tab and its text is loaded into the input field. Everything is read by libraries built into the program, so nothing is downloaded. Images are read by a vision model on the API endpoint (OCR).").weak().small());
             ui.add_space(6.0);
             egui::Grid::new("formats").num_columns(2).striped(true).spacing([18.0, 6.0]).show(ui, |ui| {
                 ui.strong("Format");
@@ -2243,9 +2428,9 @@ impl eframe::App for TxyneApp {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)) {
             self.start_translation();
         }
+        // Esc minimises to the taskbar ("Hide to system tray when minimized" still applies).
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            platform::hide_window();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
 
         egui::Panel::top("tabs").show(ui, |ui| {
@@ -2332,6 +2517,120 @@ fn field_menu(r: &egui::Response, value: &mut String) -> bool {
         }
     });
     changed
+}
+
+/// Extension used for a translation of the named file. Images read by OCR come out as plain text.
+fn output_ext_for(name: &str) -> String {
+    let path = std::path::Path::new(name);
+    if crate::docs::is_image(path) {
+        return "txt".into();
+    }
+    path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
+}
+
+/// Reads a dropped file: images through the vision model (OCR), everything else by `docs`.
+fn read_document(path: &std::path::Path, cfg: &crate::config::Config, engine: &crate::engine::Engine) -> Result<String, String> {
+    let result = read_document_inner(path, cfg, engine).map_err(|e| {
+        if e.contains("image input is not supported") {
+            "This model cannot read images. Choose a vision model (with its mmproj file) as OCR/Vision Model in Settings.".to_string()
+        } else {
+            e
+        }
+    });
+    if let Err(e) = &result {
+        log::error!("reading {}: {e}", path.display());
+    }
+    result
+}
+
+fn is_pdf(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}
+
+/// Reads a scanned PDF: each embedded page picture goes through the OCR model, in page order.
+/// Tables are asked for as Markdown tables, so their structure stays.
+fn read_pdf_scan(path: &std::path::Path, cfg: &crate::config::Config, engine: &crate::engine::Engine) -> Result<String, String> {
+    let pictures = crate::docs::pdf_page_images(path).map_err(|e| format!("{e:#}"))?;
+    let (base, key, model) = ocr_endpoint(cfg, engine)?;
+    let base_prompt = if cfg.image_prompt.trim().is_empty() {
+        crate::config::DEFAULT_IMAGE_PROMPT.to_string()
+    } else {
+        cfg.image_prompt.clone()
+    };
+    let prompt = format!("{base_prompt} Keep tables as Markdown tables, with their rows and columns.");
+    let timeout = std::time::Duration::from_secs(u64::from(cfg.image_timeout_s.max(30)));
+    let mut parts = Vec::new();
+    for (i, (bytes, mime)) in pictures.iter().enumerate() {
+        log::info!("scan {}: picture {} of {} ({} bytes)", path.display(), i + 1, pictures.len(), bytes.len());
+        let text = crate::llm::read_image(&base, &key, &model, &prompt, bytes, mime, timeout).map_err(|e| e.to_string())?;
+        if !text.trim().is_empty() {
+            parts.push(text.trim().to_string());
+        }
+    }
+    if parts.is_empty() {
+        return Err("The model found no text in the scanned pages.".into());
+    }
+    Ok(parts.join("\n\n"))
+}
+
+/// Where images are read: the API endpoint, or the own engine that also translates.
+/// The OCR model is used when set; otherwise the translation model.
+fn ocr_endpoint(cfg: &crate::config::Config, engine: &crate::engine::Engine) -> Result<(String, String, String), String> {
+    let mut chosen = cfg.image_model.clone();
+    if cfg.backend == Backend::Local && !chosen.is_empty() && !crate::config::models_dir().join(&chosen).is_file() {
+        log::info!("OCR model {chosen} is not a local file; using the translation model");
+        chosen.clear();
+    }
+    match cfg.backend {
+        Backend::Api => {
+            let model = if chosen.is_empty() { cfg.api_model.clone() } else { chosen };
+            Ok((cfg.api_url.clone(), cfg.api_key.clone(), model))
+        }
+        Backend::Local => {
+            // A chosen vision model runs with its projector; otherwise the translation model runs as it is.
+            let mut ocr_cfg = cfg.clone();
+            let model = if chosen.is_empty() {
+                cfg.local_model.clone()
+            } else {
+                ocr_cfg.local_model = chosen.clone();
+                ocr_cfg.mmproj_file = crate::models::mmproj_for(&chosen).ok_or_else(|| {
+                    format!(
+                        "{chosen} cannot read images: it has no vision projector. Choose a vision (VL) model in Settings › OCR/Vision Model. (If it is a VL model, pick it there again to download its mmproj, or put mmproj-<model name>.gguf into {}.)",
+                        crate::models::models_dir_path().display()
+                    )
+                })?;
+                chosen
+            };
+            engine.ensure_running(&ocr_cfg).map_err(|e| e.to_string())?;
+            Ok((crate::engine::Engine::base_url(cfg), String::new(), model))
+        }
+    }
+}
+
+fn read_document_inner(path: &std::path::Path, cfg: &crate::config::Config, engine: &crate::engine::Engine) -> Result<String, String> {
+    if !crate::docs::is_image(path) {
+        return match crate::docs::read_text(path) {
+            Ok(text) => Ok(text),
+            // A PDF without a text layer is a scan: its pictures go through the vision model.
+            Err(e) if e.to_string().contains("no readable text") && is_pdf(path) => read_pdf_scan(path, cfg, engine),
+            Err(e) => Err(e.to_string()),
+        };
+    }
+    let len = std::fs::metadata(path).map(|m| m.len()).map_err(|e| e.to_string())?;
+    if len > crate::docs::MAX_IMAGE_BYTES {
+        return Err(format!("Image is larger than {} MB", crate::docs::MAX_IMAGE_BYTES / (1024 * 1024)));
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let mime = crate::docs::image_mime(path).unwrap_or("image/png");
+    let (base, key, model) = ocr_endpoint(cfg, engine)?;
+    let prompt = if cfg.image_prompt.trim().is_empty() {
+        crate::config::DEFAULT_IMAGE_PROMPT.to_string()
+    } else {
+        cfg.image_prompt.clone()
+    };
+    let timeout = std::time::Duration::from_secs(u64::from(cfg.image_timeout_s.max(30)));
+    crate::llm::read_image(&base, &key, &model, &prompt, &bytes, mime, timeout)
+        .map_err(|e| e.to_string())
 }
 
 /// A document in the queue, from drop to translated output.

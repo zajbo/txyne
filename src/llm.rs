@@ -269,6 +269,76 @@ pub fn list_models(base_url: &str, api_key: &str) -> anyhow::Result<Vec<String>>
         .unwrap_or_default())
 }
 
+/// Reads the text in an image with a vision model (OCR). One request, not streamed.
+/// The image goes inline as a base64 data URL, which Ollama, LM Studio and cloud APIs accept.
+pub fn read_image(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    prompt: &str,
+    bytes: &[u8],
+    mime: &str,
+    timeout: Duration,
+) -> anyhow::Result<String> {
+    use base64::Engine as _;
+    use std::io::Read as _;
+    let data_url = format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    );
+    let body = serde_json::json!({
+        "model": if model.is_empty() { "default" } else { model },
+        "stream": false,
+        "temperature": 0.0,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": data_url}},
+            ],
+        }],
+    });
+    let ocr: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut r = ocr
+        .post(join(base_url, "chat/completions"))
+        .header("Content-Type", "application/json");
+    if !api_key.is_empty() {
+        r = r.header("Authorization", format!("Bearer {api_key}"));
+    }
+    let mut resp = r.send_json(&body).map_err(|e| match e {
+        ureq::Error::Timeout(_) => anyhow::anyhow!(
+            "The image model did not answer within {} s. Check the endpoint and that the model accepts images.",
+            timeout.as_secs()
+        ),
+        other => anyhow::anyhow!("Image reading failed: {other}"),
+    })?;
+    let code = resp.status().as_u16();
+    let mut text = String::new();
+    resp.body_mut()
+        .with_config()
+        .limit(u64::MAX)
+        .reader()
+        .read_to_string(&mut text)?;
+    if code >= 400 {
+        anyhow::bail!("HTTP {code}: {}", text.chars().take(400).collect::<String>());
+    }
+    let v: serde_json::Value = serde_json::from_str(&text)?;
+    let out = v["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if out.is_empty() {
+        anyhow::bail!("The model returned no text for this image.");
+    }
+    Ok(out)
+}
+
 /// GET {root}/health — llama-server readiness (200 = model loaded).
 pub fn health(root: &str) -> bool {
     agent()
@@ -370,6 +440,58 @@ mod stream_tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    #[test]
+    fn image_is_sent_inline_and_text_comes_back() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body).unwrap();
+            let sent = String::from_utf8(body).unwrap();
+            assert!(sent.contains("\"image_url\""));
+            assert!(sent.contains("data:image/png;base64,iVBORw0KGgo="));
+            let json = r#"{"choices":[{"message":{"content":"  Ahoj světe  "}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                json.len()
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+        let base = format!("http://{addr}");
+        let out = read_image(&base, "", "vision", "Read the text.", b"\x89PNG\r\n\x1a\n", "image/png", Duration::from_secs(30)).unwrap();
+        assert_eq!(out, "Ahoj světe");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn silent_endpoint_times_out_with_a_message() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accepts the connection and never answers.
+        let _hold = std::thread::spawn(move || {
+            let (_sock, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let base = format!("http://{addr}");
+        let err = read_image(&base, "", "vision", "Read.", b"x", "image/png", Duration::from_secs(1))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("did not answer within 1 s"), "{err}");
     }
 
     #[test]
