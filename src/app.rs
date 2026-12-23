@@ -933,7 +933,8 @@ impl TxyneApp {
                 if !self.queue.is_empty() {
                     self.ui_queue(ui);
                 }
-                if let Some(name) = &self.doc_name {
+                // The file name is already visible in the list; "From:" is only for a file that is not listed.
+                if let Some(name) = self.doc_name.as_ref().filter(|_| self.queue.is_empty()) {
                     ui.add(egui::Label::new(RichText::new(format!("From: {name}")).weak().small()).truncate())
                         .on_hover_text(name);
                 }
@@ -1153,15 +1154,19 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                                     ui.label(RichText::new("Done").weak().small());
                                 }
                             }
-                            // The name comes last, so it takes the space left over and is cut with "…"; the full name is in the tooltip.
-                            let selected = self.selected == Some(i);
-                            if ui
-                                .add(egui::Button::selectable(selected, RichText::new(&d.name).small()).truncate())
-                                .on_hover_text(format!("{}\nShow this file in the panes", d.name))
-                                .clicked()
-                            {
-                                action = Some((i, QueueAction::Select));
-                            }
+                            // The name comes last and takes the space left over: it starts at the left edge,
+                            // is cut with "…" when long, and the full name is in the tooltip.
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.spacing_mut().button_padding.x = 3.0;
+                                let selected = self.selected == Some(i);
+                                if ui
+                                    .add(egui::Button::selectable(selected, RichText::new(&d.name).small()).truncate())
+                                    .on_hover_text(format!("{}\nShow this file in the panes", d.name))
+                                    .clicked()
+                                {
+                                    action = Some((i, QueueAction::Select));
+                                }
+                            });
                         });
                     });
                 }
