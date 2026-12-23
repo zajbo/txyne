@@ -78,6 +78,7 @@ pub fn hf_resolve(repo: &str, pattern: &str) -> anyhow::Result<Vec<(String, u64)
     if files.is_empty() {
         anyhow::bail!("no .gguf matching '{pattern}' in {repo}");
     }
+    prefer_plain(&mut files, pattern);
     // Keep one model: the first file, plus its other shards if it is split.
     let first = files[0].0.rsplit('/').next().unwrap_or(&files[0].0).to_string();
     match shard_prefix(&first) {
@@ -88,6 +89,15 @@ pub fn hf_resolve(repo: &str, pattern: &str) -> anyhow::Result<Vec<(String, u64)
         None => files.truncate(1),
     }
     Ok(files)
+}
+
+/// Some repositories also offer `…-MTP-…` builds of the same quantization, which sort first.
+/// Unless MTP was asked for, the plain model is taken when there is one.
+fn prefer_plain(files: &mut Vec<(String, u64)>, pattern: &str) {
+    let is_mtp = |p: &str| name_tokens(p.rsplit('/').next().unwrap_or(p)).contains("mtp");
+    if !pattern.to_lowercase().contains("mtp") && files.iter().any(|(p, _)| !is_mtp(p)) {
+        files.retain(|(p, _)| !is_mtp(p));
+    }
 }
 
 /// The name a downloaded projector is saved under, so it is tied to its model even when the
@@ -314,6 +324,30 @@ mod projector_tests {
         let saved = super::projector_file_name(model);
         assert_eq!(best_projector(model, [saved.as_str()].into_iter()), Some(saved.as_str()));
         assert_eq!(super::pick_remote_projector(&repo[..1], model), None);
+    }
+
+    #[test]
+    fn plain_build_is_preferred_and_projector_with_mmproj_inside_the_name_is_found() {
+        let mut files = vec![("Qwythos-9B-v2-MTP-Q4_K_M.gguf".to_string(), 2), ("Qwythos-9B-v2-Q4_K_M.gguf".to_string(), 1)];
+        super::prefer_plain(&mut files, "Q4_K_M");
+        assert_eq!(files, vec![("Qwythos-9B-v2-Q4_K_M.gguf".to_string(), 1)]);
+        let repo = vec![("Qwythos-9B-v2.mmproj-f16.gguf".to_string(), 1), ("Qwythos-9B-v2.Q4_K_M.gguf".to_string(), 5)];
+        assert!(super::pick_remote_projector(&repo, "Qwythos-9B-v2.Q4_K_M.gguf").is_some());
+        assert_eq!(
+            best_projector("Qwythos-9B-v2-Q4_K_M.gguf", ["Qwythos-9B-v2.mmproj-f16.gguf"].into_iter()),
+            Some("Qwythos-9B-v2.mmproj-f16.gguf")
+        );
+    }
+
+    #[test]
+    #[ignore = "needs network"]
+    fn qwythos_live() {
+        for repo in ["empero-ai/Qwythos-9B-v2-GGUF", "mradermacher/Qwythos-9B-v2-GGUF"] {
+            let files = super::hf_resolve(repo, "Q4_K_M").unwrap();
+            let main = files[0].0.clone();
+            let mm = super::pick_remote_projector(&super::hf_files(repo).unwrap(), &main);
+            println!("{repo}: model {main}, projector {mm:?}");
+        }
     }
 
     #[test]
