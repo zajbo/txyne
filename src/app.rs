@@ -77,8 +77,8 @@ pub struct TxyneApp {
     last_pair: (String, String),
     error: Option<String>,
     focus_input: bool,
-    /// True while a single dropped document is being read into the input field.
-    reading_single: bool,
+    /// Queue item that goes into the input pane as soon as it is read (a single dropped file).
+    pending_select: Option<u64>,
     /// Documents dropped together (two or more), translated one by one.
     queue: Vec<QueuedDoc>,
     next_doc_id: u64,
@@ -224,7 +224,7 @@ impl TxyneApp {
             last_pair: (String::new(), String::new()),
             error: None,
             focus_input: true,
-            reading_single: false,
+            pending_select: None,
             queue: Vec::new(),
             next_doc_id: 1,
             translating: None,
@@ -333,32 +333,30 @@ impl TxyneApp {
     /// Files dropped on the window. One file goes into the input field; several go into the queue.
     fn start_documents(&mut self, ctx: &egui::Context, paths: Vec<std::path::PathBuf>) {
         self.tab = Tab::Translate;
-        if paths.len() == 1 {
-            let path = paths.into_iter().next().unwrap_or_default();
-            self.error = None;
-            self.doc_name = Some(file_name(&path));
+        self.error = None;
+        // Every dropped file goes into the list. A single file is also shown in the input pane once read.
+        let single = paths.len() == 1;
+        for path in paths {
+            let id = self.next_doc_id;
+            self.next_doc_id += 1;
             self.last_source = Some(path.clone());
-            self.reading_single = true;
-            self.spawn_read(ctx, None, path);
-        } else {
-            for path in paths {
-                let id = self.next_doc_id;
-                self.next_doc_id += 1;
-                self.queue.push(QueuedDoc {
-                    id,
-                    source: path.clone(),
-                    name: file_name(&path),
-                    status: DocStatus::Reading,
-                    text: String::new(),
-                    output: String::new(),
-                    target: String::new(),
-                });
-                self.spawn_read(ctx, Some(id), path);
+            if single {
+                self.pending_select = Some(id);
             }
+            self.queue.push(QueuedDoc {
+                id,
+                source: path.clone(),
+                name: file_name(&path),
+                status: DocStatus::Reading,
+                text: String::new(),
+                output: String::new(),
+                target: String::new(),
+            });
+            self.spawn_read(ctx, id, path);
         }
     }
 
-    fn spawn_read(&self, ctx: &egui::Context, id: Option<u64>, path: std::path::PathBuf) {
+    fn spawn_read(&self, ctx: &egui::Context, id: u64, path: std::path::PathBuf) {
         let tx = self.doc_tx.clone();
         let ctx = ctx.clone();
         let cfg = self.cfg.clone();
@@ -367,6 +365,21 @@ impl TxyneApp {
             let _ = tx.send(DocRead { id, result });
             ctx.request_repaint();
         });
+    }
+
+    /// Saves the translation on screen. For one queued document the file goes next to its source.
+    fn save_current_translation(&mut self) {
+        // One queued document: its own name. Otherwise (typed or pasted text) the last document's name.
+        let source = match self.queue.as_slice() {
+            [only] => only.source.clone(),
+            [] => self.last_source.clone().unwrap_or_else(|| std::path::PathBuf::from("translation")),
+            _ => std::path::PathBuf::from(self.doc_name.clone().unwrap_or_else(|| "translation".into())),
+        };
+        let text = self.output.clone();
+        let target = self.last_pair.1.clone();
+        if let Err(e) = save_translation(&source, &text, &target) {
+            self.error = Some(e);
+        }
     }
 
     /// Shows a queue item: its text in the input pane and its translation (if any) in the output pane.
@@ -710,31 +723,22 @@ impl TxyneApp {
 
     fn poll_misc(&mut self) {
         while let Ok(msg) = self.doc_rx.try_recv() {
-            match msg.id {
-                None => {
-                    self.reading_single = false;
-                    match msg.result {
-                        Ok(text) => {
-                            self.input = text;
-                            self.output.clear();
-                            self.error = None;
-                            self.focus_input = true;
-                        }
-                        Err(e) => {
-                            self.doc_name = None;
-                            self.error = Some(e);
-                        }
+            let id = msg.id;
+            if let Some(d) = self.queue.iter_mut().find(|d| d.id == id) {
+                match msg.result {
+                    Ok(text) => {
+                        d.text = text;
+                        d.status = DocStatus::Ready;
                     }
+                    Err(e) => d.status = DocStatus::ReadFailed(e),
                 }
-                Some(id) => {
-                    if let Some(d) = self.queue.iter_mut().find(|d| d.id == id) {
-                        match msg.result {
-                            Ok(text) => {
-                                d.text = text;
-                                d.status = DocStatus::Ready;
-                            }
-                            Err(e) => d.status = DocStatus::ReadFailed(e),
-                        }
+            }
+            if self.pending_select == Some(id) {
+                self.pending_select = None;
+                if let Some(i) = self.queue.iter().position(|d| d.id == id) {
+                    if self.queue[i].status == DocStatus::Ready {
+                        self.select_queue_item(i);
+                        self.focus_input = true;
                     }
                 }
             }
@@ -907,14 +911,7 @@ impl TxyneApp {
                 if !self.queue.is_empty() {
                     self.ui_queue(ui);
                 }
-                if self.reading_single {
-                    let ocr = self.doc_name.as_deref().map(|n| crate::docs::is_image(std::path::Path::new(n))).unwrap_or(false);
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        let label = if ocr { format!("Doing OCR… ({})", self.ocr_model_label()) } else { "Reading file…".to_string() };
-                        ui.label(RichText::new(label).weak().small());
-                    });
-                } else if let Some(name) = &self.doc_name {
+                if let Some(name) = &self.doc_name {
                     ui.add(egui::Label::new(RichText::new(format!("From: {name}")).weak().small()).truncate());
                 }
                 ui.add_space(8.0);
@@ -958,15 +955,9 @@ impl TxyneApp {
                         if ui.add_enabled(!self.output.is_empty(), egui::Button::new("Preview")).clicked() {
                             self.show_preview = true;
                         }
-                        if ui.add_enabled(!self.output.is_empty() && !self.busy, egui::Button::new("💾 Save"))
-                            .on_hover_text("Save the translation as a .txt file; the name follows the last document")
-                            .clicked()
-                        {
-                            let source = self.last_source.clone().unwrap_or_else(|| std::path::PathBuf::from("translation"));
-                            let target = self.last_pair.1.clone();
-                            if let Err(e) = save_translation(&source, &self.output, &target) {
-                                self.error = Some(e);
-                            }
+                        // Save beside Preview when only one document (or typed text) is translated.
+                        if self.queue.len() <= 1 && ui.add_enabled(!self.output.is_empty(), egui::Button::new("Save")).clicked() {
+                            self.save_current_translation();
                         }
                     });
                 });
@@ -2568,7 +2559,7 @@ impl TxyneApp {
 
 /// Result of reading a dropped file. `id` is None for a single file that goes into the input field.
 struct DocRead {
-    id: Option<u64>,
+    id: u64,
     result: Result<String, String>,
 }
 
