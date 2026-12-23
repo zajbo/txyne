@@ -342,7 +342,7 @@ mod projector_tests {
     #[test]
     #[ignore = "needs network"]
     fn qwythos_live() {
-        for repo in ["empero-ai/Qwythos-9B-v2-GGUF", "mradermacher/Qwythos-9B-v2-GGUF"] {
+        for repo in ["empero-ai/Qwythos-9B-v2-GGUF", "mradermacher/Qwythos-9B-v2-GGUF", "ornith-ai/Ornith-1.5-9B-GGUF"] {
             let files = super::hf_resolve(repo, "Q4_K_M").unwrap();
             let main = files[0].0.clone();
             let mm = super::pick_remote_projector(&super::hf_files(repo).unwrap(), &main);

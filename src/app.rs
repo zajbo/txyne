@@ -28,6 +28,8 @@ pub enum AppEvent {
 const DEFAULT_MODEL: &str = "tencent/Hy-MT3-7B-GGUF:Q4_K_M";
 /// Recommended larger model, shown as a hint under the download box.
 const RECOMMENDED_LARGE: &str = "tencent/Hy-MT3-30B-A3B-GGUF:Q4_K_M";
+/// Vision models (with mmproj) suggested for reading images.
+const RECOMMENDED_OCR: [&str; 2] = ["ornith-ai/Ornith-1.5-9B-GGUF:Q4_K_M", "empero-ai/Qwythos-9B-v2-GGUF:Q4_K_M"];
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
@@ -930,9 +932,6 @@ impl TxyneApp {
                 )
                 .on_hover_text(format!("Documents: {}\nImages (OCR): {}", crate::docs::FORMATS, crate::docs::IMAGE_FORMATS));
                 ui.add_space(6.0);
-                if !self.queue.is_empty() {
-                    self.ui_queue(ui);
-                }
                 // The file name is already visible in the list; "From:" is only for a file that is not listed.
                 if let Some(name) = self.doc_name.as_ref().filter(|_| self.queue.is_empty()) {
                     ui.add(egui::Label::new(RichText::new(format!("From: {name}")).weak().small()).truncate())
@@ -982,6 +981,14 @@ impl TxyneApp {
                 });
             });
         });
+        // The file list sits under both panes, so long names get room: 1.8 columns, never past the window.
+        if !self.queue.is_empty() {
+            let width = (pane_w * 1.8).min(ui.available_width());
+            ui.allocate_ui_with_layout(egui::vec2(width, queue_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(width);
+                self.ui_queue(ui);
+            });
+        }
     }
 
     /// List of dropped documents: each one translated separately, with its own Copy and Save.
@@ -1468,6 +1475,17 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                 }
                 ui.label(RichText::new("(~19.5 GB, needs more RAM and is slower)").weak().small());
             });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Recommended for OCR: ").weak().small());
+                for (n, repo) in RECOMMENDED_OCR.iter().enumerate() {
+                    if n > 0 {
+                        ui.label(RichText::new("or").weak().small());
+                    }
+                    if ui.small_button(*repo).clicked() {
+                        self.custom_repo = (*repo).into();
+                    }
+                }
+            });
 
             // Active downloads
             if !self.downloads.is_empty() {
@@ -1664,8 +1682,8 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                         ui.end_row();
                         ui.label("Translation model");
                         ui.horizontal(|ui| {
-                            { let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.api_model).desired_width(240.0)); changed |= r.changed() | field_menu(&r, &mut self.cfg.api_model); }
-                            if ui.button("Fetch list").clicked() {
+                            { let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.api_model).desired_width(340.0)); changed |= r.changed() | field_menu(&r, &mut self.cfg.api_model); }
+                            if ui.small_button("⟳").on_hover_text("Load the model list from the endpoint").clicked() {
                                 let (u, k, slot, ctx) = (self.cfg.api_url.clone(), self.cfg.api_key.clone(), self.api_models.clone(), self.ctx.clone());
                                 std::thread::spawn(move || {
                                     *slot.lock().unwrap() = llm::list_models(&u, &k).map_err(|e| e.to_string());
@@ -2410,9 +2428,9 @@ impl eframe::App for TxyneApp {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)) {
             self.start_translation();
         }
+        // Esc minimises to the taskbar ("Hide to system tray when minimized" still applies).
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            platform::hide_window();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
 
         egui::Panel::top("tabs").show(ui, |ui| {
