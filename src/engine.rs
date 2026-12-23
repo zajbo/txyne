@@ -121,7 +121,9 @@ impl Engine {
 
     fn wait_ready(&self, root: &str, model: &str) -> anyhow::Result<()> {
         let t = Instant::now();
-        while t.elapsed() < Duration::from_secs(300) {
+        // Large models on slow CPUs and disks can take many minutes to load. The loop still stops
+        // at once when llama-server exits, so a long limit only matters when loading is slow.
+        while t.elapsed() < Duration::from_secs(1800) {
             if llm::health(root) {
                 self.set_state(EngineState::Ready(model.to_string()));
                 return Ok(());
@@ -141,8 +143,8 @@ impl Engine {
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        self.set_state(EngineState::Error("timeout while loading model".into()));
-        anyhow::bail!("timeout while loading model")
+        self.set_state(EngineState::Error("timeout while loading model (30 min)".into()));
+        anyhow::bail!("timeout while loading model (30 min)")
     }
 
     pub fn touch(&self) {
