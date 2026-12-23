@@ -407,6 +407,90 @@ fn decode_entity(s: &[char]) -> Option<(char, usize)> {
     Some((ch, end + 1))
 }
 
+/// Writes the translated HTML to a temporary file, with scripts and embedded content removed,
+/// and opens it in the default browser. A Content-Security-Policy also blocks scripts and network loads.
+pub fn open_html_preview(html: &str) -> Result<(), String> {
+    let path = std::env::temp_dir().join(format!("txyne-preview-{}.html", std::process::id()));
+    std::fs::write(&path, safe_html(html)).map_err(|e| format!("Cannot write preview: {e}"))?;
+    #[cfg(windows)]
+    let launched = std::process::Command::new("explorer").arg(&path).spawn();
+    #[cfg(not(windows))]
+    let launched = std::process::Command::new("xdg-open").arg(&path).spawn();
+    launched.map(|_| ()).map_err(|e| format!("Cannot open browser: {e}"))
+}
+
+/// Removes script, iframe, object, embed and style-free active content and adds a strict policy.
+pub fn safe_html(src: &str) -> String {
+    let mut body = src.to_string();
+    for tag in ["script", "iframe", "object", "embed", "frame", "frameset", "link", "meta", "base"] {
+        body = strip_element(&body, tag);
+    }
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\">\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data: file:; style-src 'unsafe-inline'; font-src data: file:\">\
+         </head><body>{body}</body></html>"
+    )
+}
+
+/// Removes every `<tag ...>...</tag>` (or a lone opening `<tag ...>`), ignoring case.
+fn strip_element(src: &str, tag: &str) -> String {
+    let mut out = String::new();
+    let mut rest = src;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let open = format!("<{tag}");
+        let Some(start) = lower.find(&open) else {
+            out.push_str(rest);
+            break;
+        };
+        // Make sure it is the whole tag name (not e.g. <metadata>).
+        let after = lower[start + open.len()..].chars().next();
+        if matches!(after, Some(c) if c.is_ascii_alphanumeric() || c == '-') {
+            out.push_str(&rest[..start + open.len()]);
+            rest = &rest[start + open.len()..];
+            continue;
+        }
+        out.push_str(&rest[..start]);
+        let close = format!("</{tag}");
+        let end = match lower[start..].find(&close) {
+            Some(c) => {
+                let c = start + c;
+                lower[c..].find('>').map(|g| c + g + 1).unwrap_or(rest.len())
+            }
+            // Void tags (meta, link, base, embed) end with their own '>'; an unclosed container
+            // (such as a script) would run on to the end, so everything after it is dropped.
+            None if matches!(tag, "meta" | "link" | "base" | "embed") => {
+                lower[start..].find('>').map(|g| start + g + 1).unwrap_or(rest.len())
+            }
+            None => rest.len(),
+        };
+        rest = &rest[end..];
+    }
+    out
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn scripts_and_frames_are_removed() {
+        let html = "<p>Ahoj</p><SCRIPT type=x>alert(1)</SCRIPT><iframe src='x'></iframe><p onclick=y>Svět</p>";
+        let out = safe_html(html);
+        assert!(!out.to_ascii_lowercase().contains("<script"));
+        assert!(!out.to_ascii_lowercase().contains("alert"));
+        assert!(!out.to_ascii_lowercase().contains("<iframe"));
+        assert!(out.contains("<p>Ahoj</p>"));
+        assert!(out.contains("Content-Security-Policy"));
+    }
+
+    #[test]
+    fn unclosed_script_is_cut_to_the_end() {
+        let out = strip_element("<p>a</p><script>evil()", "script");
+        assert_eq!(out, "<p>a</p>");
+    }
+}
+
 // ------------------------------------------------------------------ RTF
 
 /// Destinations whose text is not part of the document body.

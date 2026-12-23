@@ -86,6 +86,10 @@ pub struct TxyneApp {
     translating: Option<usize>,
     /// Queue item shown in the input and output panes (clicked by its file name).
     selected: Option<usize>,
+    /// Extension of the file the current translation came from; decides how Preview shows it.
+    output_ext: String,
+    show_preview: bool,
+    md_cache: egui_commonmark::CommonMarkCache,
     /// "Translate all" is running: start the next pending document when one finishes.
     queue_auto: bool,
     doc_tx: Sender<DocRead>,
@@ -223,6 +227,9 @@ impl TxyneApp {
             next_doc_id: 1,
             translating: None,
             selected: None,
+            output_ext: String::new(),
+            show_preview: false,
+            md_cache: egui_commonmark::CommonMarkCache::default(),
             queue_auto: false,
             doc_tx,
             doc_rx,
@@ -368,6 +375,10 @@ impl TxyneApp {
         self.doc_name = Some(d.name.clone());
         self.error = None;
         self.selected = Some(i);
+        self.output_ext = std::path::Path::new(&d.name)
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
     }
 
     /// Translates queue item `i` by handing its text to the normal translation pipeline.
@@ -376,6 +387,7 @@ impl TxyneApp {
             return;
         }
         self.input = self.queue[i].text.clone();
+        self.doc_name = Some(self.queue[i].name.clone());
         self.queue[i].status = DocStatus::Translating;
         self.translating = Some(i);
         self.selected = Some(i);
@@ -408,11 +420,58 @@ impl TxyneApp {
         }
     }
 
+    /// Preview of the translation in its original format: Markdown is rendered, HTML opens in the browser
+    /// with scripts blocked, other formats show the text as it is.
+    fn ui_preview(&mut self, ctx: &egui::Context) {
+        if !self.show_preview {
+            return;
+        }
+        let mut open = true;
+        let ext = self.output_ext.clone();
+        let text = self.output.clone();
+        let mut browser_error: Option<String> = None;
+        egui::Window::new("Preview")
+            .open(&mut open)
+            .default_size([560.0, 480.0])
+            .resizable(true)
+            .show(ctx, |ui| match ext.as_str() {
+                "md" | "markdown" => {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        egui_commonmark::CommonMarkViewer::new().show(ui, &mut self.md_cache, &text);
+                    });
+                }
+                "html" | "htm" | "xhtml" => {
+                    ui.label(RichText::new("HTML opens in your web browser, the way it looks on a web page. Scripts are switched off.").weak().small());
+                    if ui.button("Open in browser").clicked() {
+                        browser_error = crate::docs::open_html_preview(&text).err();
+                    }
+                }
+                _ => {
+                    ui.label(RichText::new("This format has no formatting in the reader, so the text is shown as it is.").weak().small());
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.label(&text);
+                    });
+                }
+            });
+        if let Some(e) = browser_error {
+            self.error = Some(e);
+        }
+        if !open {
+            self.show_preview = false;
+        }
+    }
+
     fn start_translation(&mut self) {
         let text = self.input.trim().to_string();
         if text.is_empty() || self.busy {
             return;
         }
+        self.output_ext = self
+            .doc_name
+            .as_deref()
+            .and_then(|n| std::path::Path::new(n).extension())
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
         self.update_detection();
         // Quick local guess – used as fallback if the model cannot tell.
         let hint = self.detected.as_ref().map(|d| d.code.to_string()).unwrap_or_default();
@@ -865,6 +924,9 @@ impl TxyneApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add_enabled(!self.output.is_empty(), egui::Button::new("📋 Copy")).clicked() {
                             ui.ctx().copy_text(self.output.clone());
+                        }
+                        if ui.add_enabled(!self.output.is_empty(), egui::Button::new("Preview")).clicked() {
+                            self.show_preview = true;
                         }
                     });
                 });
@@ -2122,6 +2184,7 @@ impl eframe::App for TxyneApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.ui_preview(&ctx);
         // Files dropped on the window: one goes into the input field, several go into the queue.
         let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
             i.raw
