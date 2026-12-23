@@ -906,17 +906,21 @@ impl TxyneApp {
                     .wrap(),
                 )
                 .on_hover_text(format!("Documents: {}\nImages (OCR): {}", crate::docs::FORMATS, crate::docs::IMAGE_FORMATS));
+                ui.add_space(6.0);
                 if !self.queue.is_empty() {
                     self.ui_queue(ui);
                 }
                 if self.reading_single {
+                    let ocr = self.doc_name.as_deref().map(|n| crate::docs::is_image(std::path::Path::new(n))).unwrap_or(false);
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new("Reading file…").weak().small());
+                        let label = if ocr { format!("Doing OCR… ({})", self.ocr_model_label()) } else { "Reading file…".to_string() };
+                        ui.label(RichText::new(label).weak().small());
                     });
                 } else if let Some(name) = &self.doc_name {
                     ui.add(egui::Label::new(RichText::new(format!("From: {name}")).weak().small()).truncate());
                 }
+                ui.add_space(8.0);
                 // With a queue on screen, the controls row comes back once the list is cleared.
                 if self.queue.is_empty() {
                     ui.horizontal(|ui| {
@@ -974,6 +978,12 @@ impl TxyneApp {
     }
 
     /// List of dropped documents: each one translated separately, with its own Copy and Save.
+    /// Model name shown while OCR runs: the image model, or the API model when none is set.
+    fn ocr_model_label(&self) -> String {
+        if self.cfg.image_model.is_empty() { self.cfg.api_model.clone() } else { self.cfg.image_model.clone() }
+            .chars().take(40).collect::<String>()
+    }
+
     /// True when the current document, or a queued one, is an image.
     fn image_in_play(&self) -> bool {
         let current = self.doc_name.as_deref().map(|n| crate::docs::is_image(std::path::Path::new(n))).unwrap_or(false);
@@ -1079,7 +1089,9 @@ impl TxyneApp {
                             }
                             match &d.status {
                                 DocStatus::Reading => {
-                                    ui.label(RichText::new("Reading…").weak().small());
+                                    let ocr = crate::docs::is_image(&d.source);
+                                    let label = if ocr { format!("Doing OCR… ({})", self.ocr_model_label()) } else { "Reading…".to_string() };
+                                    ui.label(RichText::new(label).weak().small());
                                     ui.spinner();
                                 }
                                 DocStatus::ReadFailed(e) | DocStatus::TranslateFailed(e) => {
