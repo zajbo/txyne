@@ -985,10 +985,28 @@ impl TxyneApp {
         name.chars().take(40).collect::<String>()
     }
 
-    /// "OCR/Vision Model" dropdown, one row of the Translation engine grid. Empty = the translation model.
+    /// One prompt editor row of the Generation grid: label, text box, note and Reset on one line.
+fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, default: &str, changed: &mut bool) {
+    ui.label(label);
+    ui.vertical(|ui| {
+        *changed |= ui.add(egui::TextEdit::multiline(text).desired_width(520.0).desired_rows(5)).changed();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(note).weak().small());
+            if ui.small_button("Reset").clicked() {
+                *text = default.to_string();
+                *changed = true;
+            }
+        });
+    });
+    ui.end_row();
+}
+
+/// "OCR/Vision Model" dropdown, one row of the Translation engine grid. Empty = the translation model.
+/// The list comes from the API endpoint, so it is only read in API mode.
     fn ocr_model_row(&mut self, ui: &mut egui::Ui, changed: &mut bool) {
-        let models: Vec<String> = self.api_models.lock().unwrap().clone().unwrap_or_default();
-        let fetch_err = self.api_models.lock().unwrap().clone().err();
+        let api = self.cfg.backend == Backend::Api;
+        let models: Vec<String> = if api { self.api_models.lock().unwrap().clone().unwrap_or_default() } else { Vec::new() };
+        let fetch_err = if api { self.api_models.lock().unwrap().clone().err() } else { None };
         ui.label("OCR/Vision Model");
         ui.horizontal(|ui| {
             let shown = if self.cfg.image_model.is_empty() { "same as translation model".to_string() } else { self.cfg.image_model.clone() };
@@ -1003,7 +1021,7 @@ impl TxyneApp {
                     }
                 }
             });
-            if ui.small_button("⟳").on_hover_text("Load the model list from the endpoint").clicked() {
+            if api && ui.small_button("⟳").on_hover_text("Load the model list from the endpoint").clicked() {
                 let (u, k, slot, ctx) = (self.cfg.api_url.clone(), self.cfg.api_key.clone(), self.api_models.clone(), self.ctx.clone());
                 std::thread::spawn(move || {
                     *slot.lock().unwrap() = crate::llm::list_models(&u, &k).map_err(|e| e.to_string());
@@ -1731,30 +1749,8 @@ impl TxyneApp {
                 ui.label("Temperature");
                 changed |= ui.add(egui::Slider::new(&mut self.cfg.temperature, 0.0..=1.5).step_by(0.05)).changed();
                 ui.end_row();
-                ui.label("System prompt");
-                ui.vertical(|ui| {
-                    changed |= ui.add(egui::TextEdit::multiline(&mut self.cfg.system_prompt).desired_width(520.0).desired_rows(5)).changed();
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Placeholders: {source} {target}").weak().small());
-                        if ui.small_button("Reset").clicked() {
-                            self.cfg.system_prompt = DEFAULT_PROMPT.into();
-                            changed = true;
-                        }
-                    });
-                });
-                ui.end_row();
-                ui.label("OCR/Vision prompt");
-                ui.vertical(|ui| {
-                    changed |= ui.add(egui::TextEdit::multiline(&mut self.cfg.image_prompt).desired_width(520.0).desired_rows(5)).changed();
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Sent with every image").weak().small());
-                        if ui.small_button("Reset").clicked() {
-                            self.cfg.image_prompt = crate::config::DEFAULT_IMAGE_PROMPT.into();
-                            changed = true;
-                        }
-                    });
-                });
-                ui.end_row();
+                Self::prompt_editor(ui, "System prompt", &mut self.cfg.system_prompt, "Placeholders: {source} {target}", DEFAULT_PROMPT, &mut changed);
+                Self::prompt_editor(ui, "OCR/Vision prompt", &mut self.cfg.image_prompt, "Sent with every image", crate::config::DEFAULT_IMAGE_PROMPT, &mut changed);
             });
 
             section(ui, "Languages");
