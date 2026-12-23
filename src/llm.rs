@@ -279,6 +279,21 @@ pub fn read_image(
     bytes: &[u8],
     mime: &str,
 ) -> anyhow::Result<String> {
+    read_image_within(base_url, api_key, model, prompt, bytes, mime, OCR_TIMEOUT)
+}
+
+/// Longest wait for one image: a model that accepts the request but never answers must not hang the app.
+pub const OCR_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn read_image_within(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    prompt: &str,
+    bytes: &[u8],
+    mime: &str,
+    timeout: Duration,
+) -> anyhow::Result<String> {
     use base64::Engine as _;
     use std::io::Read as _;
     let data_url = format!(
@@ -297,13 +312,25 @@ pub fn read_image(
             ],
         }],
     });
-    let mut r = agent()
+    let ocr: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut r = ocr
         .post(join(base_url, "chat/completions"))
         .header("Content-Type", "application/json");
     if !api_key.is_empty() {
         r = r.header("Authorization", format!("Bearer {api_key}"));
     }
-    let mut resp = r.send_json(&body)?;
+    let mut resp = r.send_json(&body).map_err(|e| match e {
+        ureq::Error::Timeout(_) => anyhow::anyhow!(
+            "The image model did not answer within {} s. Check the endpoint and that the model accepts images.",
+            timeout.as_secs()
+        ),
+        other => anyhow::anyhow!("Image reading failed: {other}"),
+    })?;
     let code = resp.status().as_u16();
     let mut text = String::new();
     resp.body_mut()
@@ -463,6 +490,22 @@ mod stream_tests {
         let out = read_image(&base, "", "vision", "Read the text.", b"\x89PNG\r\n\x1a\n", "image/png").unwrap();
         assert_eq!(out, "Ahoj světe");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn silent_endpoint_times_out_with_a_message() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accepts the connection and never answers.
+        let _hold = std::thread::spawn(move || {
+            let (_sock, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let base = format!("http://{addr}");
+        let err = read_image_within(&base, "", "vision", "Read.", b"x", "image/png", Duration::from_secs(1))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("did not answer within 1 s"), "{err}");
     }
 
     #[test]
