@@ -981,9 +981,9 @@ impl TxyneApp {
                 });
             });
         });
-        // The file list sits under both panes, so long names get room: 1.4 columns, never past the window.
+        // The file list sits under both panes, so long names get room: 1.2 columns, never past the window.
         if !self.queue.is_empty() {
-            let width = (pane_w * 1.4).min(ui.available_width());
+            let width = (pane_w * 1.2).min(ui.available_width());
             ui.allocate_ui_with_layout(egui::vec2(width, queue_h), egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.set_width(width);
                 self.ui_queue(ui);
@@ -2543,6 +2543,36 @@ fn read_document(path: &std::path::Path, cfg: &crate::config::Config, engine: &c
     result
 }
 
+fn is_pdf(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}
+
+/// Reads a scanned PDF: each embedded page picture goes through the OCR model, in page order.
+/// Tables are asked for as Markdown tables, so their structure stays.
+fn read_pdf_scan(path: &std::path::Path, cfg: &crate::config::Config, engine: &crate::engine::Engine) -> Result<String, String> {
+    let pictures = crate::docs::pdf_page_images(path).map_err(|e| format!("{e:#}"))?;
+    let (base, key, model) = ocr_endpoint(cfg, engine)?;
+    let base_prompt = if cfg.image_prompt.trim().is_empty() {
+        crate::config::DEFAULT_IMAGE_PROMPT.to_string()
+    } else {
+        cfg.image_prompt.clone()
+    };
+    let prompt = format!("{base_prompt} Keep tables as Markdown tables, with their rows and columns.");
+    let timeout = std::time::Duration::from_secs(u64::from(cfg.image_timeout_s.max(30)));
+    let mut parts = Vec::new();
+    for (i, (bytes, mime)) in pictures.iter().enumerate() {
+        log::info!("scan {}: picture {} of {} ({} bytes)", path.display(), i + 1, pictures.len(), bytes.len());
+        let text = crate::llm::read_image(&base, &key, &model, &prompt, bytes, mime, timeout).map_err(|e| e.to_string())?;
+        if !text.trim().is_empty() {
+            parts.push(text.trim().to_string());
+        }
+    }
+    if parts.is_empty() {
+        return Err("The model found no text in the scanned pages.".into());
+    }
+    Ok(parts.join("\n\n"))
+}
+
 /// Where images are read: the API endpoint, or the own engine that also translates.
 /// The OCR model is used when set; otherwise the translation model.
 fn ocr_endpoint(cfg: &crate::config::Config, engine: &crate::engine::Engine) -> Result<(String, String, String), String> {
@@ -2579,7 +2609,12 @@ fn ocr_endpoint(cfg: &crate::config::Config, engine: &crate::engine::Engine) -> 
 
 fn read_document_inner(path: &std::path::Path, cfg: &crate::config::Config, engine: &crate::engine::Engine) -> Result<String, String> {
     if !crate::docs::is_image(path) {
-        return crate::docs::read_text(path).map_err(|e| e.to_string());
+        return match crate::docs::read_text(path) {
+            Ok(text) => Ok(text),
+            // A PDF without a text layer is a scan: its pictures go through the vision model.
+            Err(e) if e.to_string().contains("no readable text") && is_pdf(path) => read_pdf_scan(path, cfg, engine),
+            Err(e) => Err(e.to_string()),
+        };
     }
     let len = std::fs::metadata(path).map(|m| m.len()).map_err(|e| e.to_string())?;
     if len > crate::docs::MAX_IMAGE_BYTES {

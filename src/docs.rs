@@ -1,7 +1,7 @@
 //! Reads the text out of documents so it can be translated.
 //!
 //! Everything here is pure Rust and built into the program: no downloads, no
-//! external tools. Supported: PDF (text layer only), DOCX, ODT, EPUB, RTF,
+//! external tools. Supported: PDF (text layer; scanned pages go to the vision model), DOCX, ODT, EPUB, RTF,
 //! HTML, SRT/VTT subtitles, and plain text files (TXT, MD, CSV, JSON).
 
 use std::io::Read;
@@ -61,7 +61,8 @@ pub fn read_text(path: &Path) -> Result<String> {
     };
     let text = tidy(&raw);
     if text.is_empty() {
-        bail!("The file contains no readable text. Scanned pages (images) are not supported yet.");
+        // The caller reads a PDF without text as scanned pages (see `pdf_page_images`).
+        bail!("The file contains no readable text.");
     }
     Ok(text)
 }
@@ -103,6 +104,99 @@ fn tidy(s: &str) -> String {
 
 fn pdf_text(path: &Path) -> Result<String> {
     pdf_extract::extract_text(path).map_err(|e| anyhow::anyhow!("PDF could not be read: {e}"))
+}
+
+/// Pictures of a PDF in page order, for scanned pages with no text layer. Returns (bytes, MIME type).
+/// JPEG pictures are passed on unchanged; plain 8-bit RGB or grey pictures are re-encoded as PNG.
+/// Other encodings (CCITT fax, JPEG 2000, indexed colour, transparency masks) are skipped.
+/// Text drawn as vector shapes is not a picture, so it is not returned.
+pub fn pdf_page_images(path: &Path) -> Result<Vec<(Vec<u8>, &'static str)>> {
+    let doc = lopdf::Document::load(path).with_context(|| format!("Cannot open {}", path.display()))?;
+    let mut out = Vec::new();
+    let mut skipped = 0usize;
+    for (_, page_id) in doc.get_pages() {
+        for img in doc.get_page_images(page_id).unwrap_or_default() {
+            let filters = img.filters.clone().unwrap_or_default();
+            let size_ok = |n: usize| n as u64 <= MAX_IMAGE_BYTES;
+            if filters.len() == 1 && filters[0] == "DCTDecode" {
+                if size_ok(img.content.len()) {
+                    out.push((img.content.to_vec(), "image/jpeg"));
+                } else {
+                    skipped += 1;
+                }
+                continue;
+            }
+            let plain = filters.is_empty() || (filters.len() == 1 && filters[0] == "FlateDecode");
+            let channels = color_channels(&doc, img.origin_dict.get(b"ColorSpace").ok());
+            if !plain || channels == 0 || img.bits_per_component.unwrap_or(8) != 8 {
+                skipped += 1;
+                continue;
+            }
+            let pixels = doc
+                .get_object(img.id)
+                .and_then(|o| o.as_stream())
+                .and_then(|st| st.decompressed_content());
+            let (w, h) = (img.width.max(0) as u32, img.height.max(0) as u32);
+            match pixels {
+                Ok(data) if w > 0 && h > 0 && data.len() == (w as usize) * (h as usize) * channels => {
+                    let color = if channels == 3 { png::ColorType::Rgb } else { png::ColorType::Grayscale };
+                    match encode_png(w, h, color, &data) {
+                        Ok(png) if size_ok(png.len()) => out.push((png, "image/png")),
+                        _ => skipped += 1,
+                    }
+                }
+                _ => skipped += 1,
+            }
+        }
+    }
+    if out.is_empty() {
+        bail!(
+            "The PDF has no text layer and no readable pictures ({skipped} skipped). Scanned pages in CCITT or JPEG 2000 format are not supported."
+        );
+    }
+    Ok(out)
+}
+
+/// Colour channels of an image's colour space: DeviceRGB/DeviceGray, or an ICC profile's /N.
+/// Anything else (indexed, separation, lab) gives 0 and the picture is skipped.
+fn color_channels(doc: &lopdf::Document, space: Option<&lopdf::Object>) -> usize {
+    let Some(space) = space else { return 0 };
+    let (_, space) = doc.dereference(space).unwrap_or((None, space));
+    match space {
+        lopdf::Object::Name(n) => match n.as_slice() {
+            b"DeviceRGB" => 3,
+            b"DeviceGray" => 1,
+            _ => 0,
+        },
+        lopdf::Object::Array(items) => {
+            let is_icc = items.first().and_then(|o| o.as_name().ok()) == Some(b"ICCBased".as_slice());
+            if !is_icc {
+                return 0;
+            }
+            let profile = items.get(1).and_then(|o| doc.dereference(o).ok().map(|(_, o)| o));
+            let n = profile
+                .and_then(|o| o.as_stream().ok())
+                .and_then(|st| st.dict.get(b"N").ok())
+                .and_then(|o| o.as_i64().ok());
+            match n {
+                Some(3) => 3,
+                Some(1) => 1,
+                _ => 0,
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn encode_png(w: u32, h: u32, color: png::ColorType, data: &[u8]) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut enc = png::Encoder::new(&mut buf, w, h);
+    enc.set_color(color);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header()?;
+    writer.write_image_data(data)?;
+    drop(writer);
+    Ok(buf)
 }
 
 // ------------------------------------------------------------------ ZIP helpers
@@ -737,6 +831,32 @@ mod tests {
     }
 
     #[test]
+    fn png_encoding_round_trips_pixels() {
+        let data = [255u8, 0, 0, 0, 255, 0, 0, 0, 255, 9, 9, 9];
+        let png = encode_png(2, 2, png::ColorType::Rgb, &data).unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap();
+        let mut out = vec![0; reader.output_buffer_size()];
+        reader.next_frame(&mut out).unwrap();
+        assert_eq!(&out[..12], &data);
+    }
+
+    #[test]
+    fn pdf_without_pictures_or_text_is_an_error() {
+        let mut doc = lopdf::Document::with_version("1.5");
+        let pages = doc.new_object_id();
+        let page = doc.add_object(lopdf::dictionary! { "Type" => "Page", "Parent" => pages,
+            "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()] });
+        doc.objects.insert(pages, lopdf::dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }.into());
+        let catalog = doc.add_object(lopdf::dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", catalog);
+        let path = std::env::temp_dir().join("txyne_empty_test.pdf");
+        doc.save(&path).unwrap();
+        let err = pdf_page_images(&path).unwrap_err().to_string();
+        let _ = std::fs::remove_file(&path);
+        assert!(err.contains("no text layer"), "{err}");
+    }
+
+    #[test]
     fn images_are_recognised_by_extension() {
         assert_eq!(image_mime(Path::new("scan.JPG")), Some("image/jpeg"));
         assert_eq!(image_mime(Path::new("page.png")), Some("image/png"));
@@ -857,5 +977,19 @@ mod file_tests {
                 .contains("no readable text")
         );
         let _ = std::fs::remove_file(&p2);
+    }
+}
+
+#[cfg(test)]
+mod live_pdf {
+    #[test]
+    #[ignore = "set TXYNE_TEST_PDF to a PDF path"]
+    fn pictures_of_a_real_pdf() {
+        let Ok(p) = std::env::var("TXYNE_TEST_PDF") else { return };
+        let pics = super::pdf_page_images(std::path::Path::new(&p)).unwrap();
+        for (i, (b, m)) in pics.iter().enumerate() {
+            println!("picture {i}: {m} {} bytes", b.len());
+        }
+        println!("count {}", pics.len());
     }
 }
