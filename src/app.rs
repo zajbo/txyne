@@ -1006,7 +1006,11 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
 /// The list comes from the API endpoint, so it is only read in API mode.
     fn ocr_model_row(&mut self, ui: &mut egui::Ui, changed: &mut bool) {
         let api = self.cfg.backend == Backend::Api;
-        let models: Vec<String> = if api { self.api_models.lock().unwrap().clone().unwrap_or_default() } else { Vec::new() };
+        let models: Vec<String> = if api {
+            self.api_models.lock().unwrap().clone().unwrap_or_default()
+        } else {
+            self.local.iter().map(|m| m.file.clone()).collect()
+        };
         let fetch_err = if api { self.api_models.lock().unwrap().clone().err() } else { None };
         ui.label("OCR/Vision Model");
         ui.horizontal(|ui| {
@@ -2436,7 +2440,13 @@ fn output_ext_for(name: &str) -> String {
 
 /// Reads a dropped file: images through the vision model (OCR), everything else by `docs`.
 fn read_document(path: &std::path::Path, cfg: &crate::config::Config, engine: &crate::engine::Engine) -> Result<String, String> {
-    let result = read_document_inner(path, cfg, engine);
+    let result = read_document_inner(path, cfg, engine).map_err(|e| {
+        if e.contains("image input is not supported") {
+            "This model cannot read images. Choose a vision model (with its mmproj file) as OCR/Vision Model in Settings.".to_string()
+        } else {
+            e
+        }
+    });
     if let Err(e) = &result {
         log::error!("reading {}: {e}", path.display());
     }
@@ -2453,8 +2463,21 @@ fn ocr_endpoint(cfg: &crate::config::Config, engine: &crate::engine::Engine) -> 
             Ok((cfg.api_url.clone(), cfg.api_key.clone(), model))
         }
         Backend::Local => {
-            engine.ensure_running(cfg).map_err(|e| e.to_string())?;
-            let model = if chosen.is_empty() { cfg.local_model.clone() } else { chosen };
+            // A chosen vision model runs with its projector; otherwise the translation model runs as it is.
+            let mut ocr_cfg = cfg.clone();
+            let model = if chosen.is_empty() {
+                cfg.local_model.clone()
+            } else {
+                ocr_cfg.local_model = chosen.clone();
+                ocr_cfg.mmproj_file = crate::models::mmproj_for(&chosen).ok_or_else(|| {
+                    format!(
+                        "No vision projector (mmproj-*.gguf) for {chosen}. Download the model again in the Models tab, or put the mmproj file from the same model page into {}.",
+                        crate::models::models_dir_path().display()
+                    )
+                })?;
+                chosen
+            };
+            engine.ensure_running(&ocr_cfg).map_err(|e| e.to_string())?;
             Ok((crate::engine::Engine::base_url(cfg), String::new(), model))
         }
     }

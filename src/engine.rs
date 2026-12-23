@@ -71,7 +71,13 @@ impl Engine {
         }
         let exe = server_exe(cfg.engine_variant)
             .ok_or_else(|| anyhow::anyhow!("Engine not installed – click 'Install engine' in Settings."))?;
-        let sig = format!("{}|{}|{}|{:?}", cfg.local_model, cfg.ctx_size, cfg.threads, cfg.engine_variant);
+        let mmproj_path = (!cfg.mmproj_file.is_empty()).then(|| models_dir().join(&cfg.mmproj_file));
+        if let Some(mm) = &mmproj_path {
+            if !mm.exists() {
+                anyhow::bail!("Vision projector file not found: {}", mm.display());
+            }
+        }
+        let sig = format!("{}|{}|{}|{:?}|{}", cfg.local_model, cfg.ctx_size, cfg.threads, cfg.engine_variant, cfg.mmproj_file);
         let root = format!("http://127.0.0.1:{}", cfg.port);
 
         let mut inner = self.inner.lock().unwrap();
@@ -98,7 +104,11 @@ impl Engine {
         };
         let mut cmd = Command::new(&exe);
         cmd.current_dir(exe.parent().unwrap())
-            .arg("-m").arg(&model_path)
+            .arg("-m").arg(&model_path);
+        if let Some(mm) = &mmproj_path {
+            cmd.arg("--mmproj").arg(mm);
+        }
+        cmd
             .args(["--host", "127.0.0.1", "--port", &cfg.port.to_string()])
             .args(["-c", &cfg.ctx_size.to_string()])
             .args(["-t", &threads.to_string()])
