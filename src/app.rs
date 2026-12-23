@@ -357,8 +357,9 @@ impl TxyneApp {
     fn spawn_read(&self, ctx: &egui::Context, id: Option<u64>, path: std::path::PathBuf) {
         let tx = self.doc_tx.clone();
         let ctx = ctx.clone();
+        let cfg = self.cfg.clone();
         std::thread::spawn(move || {
-            let result = crate::docs::read_text(&path).map_err(|e| e.to_string());
+            let result = read_document(&path, &cfg);
             let _ = tx.send(DocRead { id, result });
             ctx.request_repaint();
         });
@@ -375,10 +376,7 @@ impl TxyneApp {
         self.doc_name = Some(d.name.clone());
         self.error = None;
         self.selected = Some(i);
-        self.output_ext = std::path::Path::new(&d.name)
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
+        self.output_ext = output_ext_for(&d.name);
     }
 
     /// Translates queue item `i` by handing its text to the normal translation pipeline.
@@ -481,12 +479,7 @@ impl TxyneApp {
         if text.is_empty() || self.busy {
             return;
         }
-        self.output_ext = self
-            .doc_name
-            .as_deref()
-            .and_then(|n| std::path::Path::new(n).extension())
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
+        self.output_ext = output_ext_for(self.doc_name.as_deref().unwrap_or(""));
         self.update_detection();
         // Quick local guess – used as fallback if the model cannot tell.
         let hint = self.detected.as_ref().map(|d| d.code.to_string()).unwrap_or_default();
@@ -866,6 +859,8 @@ impl TxyneApp {
                     {
                         self.start_translation();
                     }
+                    // Left of Translate: the vision model used for images and scans.
+                    self.image_model_combo(ui);
                 }
             });
         });
@@ -897,7 +892,7 @@ impl TxyneApp {
                 });
                 ui.add(
                     egui::Label::new(
-                        RichText::new(format!("Drop a file here to read it: {}.", crate::docs::FORMATS))
+                        RichText::new(format!("Drop a file here to read it: {}. Images ({}) are read by OCR.", crate::docs::FORMATS, crate::docs::IMAGE_FORMATS))
                             .weak()
                             .small(),
                     )
@@ -961,6 +956,50 @@ impl TxyneApp {
     }
 
     /// List of dropped documents: each one translated separately, with its own Copy and Save.
+    /// Dropdown of the vision model used to read images (OCR). The list comes from the
+    /// API endpoint; the refresh button loads it when Settings has not done so yet.
+    fn image_model_combo(&mut self, ui: &mut egui::Ui) {
+        let fetched = self.api_models.lock().unwrap().clone();
+        let models = fetched.clone().unwrap_or_default();
+        let shown = if self.cfg.image_model.is_empty() {
+            "Image model: same as API".to_string()
+        } else {
+            self.cfg.image_model.clone()
+        };
+        let mut changed = false;
+        egui::ComboBox::from_id_salt("image_model")
+            .width(190.0)
+            .selected_text(shown)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(self.cfg.image_model.is_empty(), "Same as API model").clicked() {
+                    self.cfg.image_model.clear();
+                    changed = true;
+                }
+                for m in &models {
+                    if ui.selectable_label(&self.cfg.image_model == m, m).clicked() {
+                        self.cfg.image_model = m.clone();
+                        changed = true;
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Vision model for reading images and scans (OCR). Choose one that accepts images.");
+        if changed {
+            self.save();
+        }
+        if ui.small_button("⟳").on_hover_text("Load the model list from the API endpoint").clicked() {
+            let (u, k, slot, ctx) = (self.cfg.api_url.clone(), self.cfg.api_key.clone(), self.api_models.clone(), self.ctx.clone());
+            std::thread::spawn(move || {
+                *slot.lock().unwrap() = crate::llm::list_models(&u, &k).map_err(|e| e.to_string());
+                ctx.request_repaint();
+            });
+        }
+        if let Err(e) = fetched {
+            ui.label(RichText::new(e).small().color(Color32::LIGHT_RED))
+                .on_hover_text("Could not load the model list");
+        }
+    }
+
     fn ui_queue(&mut self, ui: &mut egui::Ui) {
         let mut action: Option<(usize, QueueAction)> = None;
         let mut translate_all = false;
@@ -1848,6 +1887,24 @@ impl TxyneApp {
                         err_label(ui, "Download finished, but the model is not complete. Press Download again.");
                     }
                 }
+                ui.add_space(12.0);
+                egui::CollapsingHeader::new("Advanced · Image reading (OCR)")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("A vision model on the API endpoint above reads text from images (PNG, JPG, WEBP, GIF, BMP). Pick the model next to Translate, or set it here.").weak().small());
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Model");
+                            let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.image_model).hint_text("empty = same as API model").desired_width(300.0));
+                            changed |= r.changed();
+                        });
+                        ui.label("Instruction");
+                        changed |= ui.add(egui::TextEdit::multiline(&mut self.cfg.image_prompt).desired_rows(4).desired_width(f32::INFINITY)).changed();
+                        if ui.small_button("Reset instruction").clicked() {
+                            self.cfg.image_prompt = crate::config::DEFAULT_IMAGE_PROMPT.into();
+                            changed = true;
+                        }
+                    });
             });
         });
         if changed {
@@ -2016,7 +2073,7 @@ impl TxyneApp {
                 }
             });
             section(ui, "Readable document formats");
-            ui.label(RichText::new("Drop a file on the Translate tab and its text is loaded into the input field. Everything is read by libraries built into the program, so nothing is downloaded.").weak().small());
+            ui.label(RichText::new("Drop a file on the Translate tab and its text is loaded into the input field. Everything is read by libraries built into the program, so nothing is downloaded. Images are read by a vision model on the API endpoint (OCR).").weak().small());
             ui.add_space(6.0);
             egui::Grid::new("formats").num_columns(2).striped(true).spacing([18.0, 6.0]).show(ui, |ui| {
                 ui.strong("Format");
@@ -2331,6 +2388,36 @@ fn field_menu(r: &egui::Response, value: &mut String) -> bool {
         }
     });
     changed
+}
+
+/// Extension used for a translation of the named file. Images read by OCR come out as plain text.
+fn output_ext_for(name: &str) -> String {
+    let path = std::path::Path::new(name);
+    if crate::docs::is_image(path) {
+        return "txt".into();
+    }
+    path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
+}
+
+/// Reads a dropped file: images through the vision model (OCR), everything else by `docs`.
+fn read_document(path: &std::path::Path, cfg: &crate::config::Config) -> Result<String, String> {
+    if !crate::docs::is_image(path) {
+        return crate::docs::read_text(path).map_err(|e| e.to_string());
+    }
+    let len = std::fs::metadata(path).map(|m| m.len()).map_err(|e| e.to_string())?;
+    if len > crate::docs::MAX_IMAGE_BYTES {
+        return Err(format!("Image is larger than {} MB", crate::docs::MAX_IMAGE_BYTES / (1024 * 1024)));
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let mime = crate::docs::image_mime(path).unwrap_or("image/png");
+    let model = if cfg.image_model.is_empty() { cfg.api_model.clone() } else { cfg.image_model.clone() };
+    let prompt = if cfg.image_prompt.trim().is_empty() {
+        crate::config::DEFAULT_IMAGE_PROMPT.to_string()
+    } else {
+        cfg.image_prompt.clone()
+    };
+    crate::llm::read_image(&cfg.api_url, &cfg.api_key, &model, &prompt, &bytes, mime)
+        .map_err(|e| e.to_string())
 }
 
 /// A document in the queue, from drop to translated output.

@@ -16,6 +16,30 @@ use quick_xml::events::{BytesStart, Event};
 /// Formats accepted by [`read_text`], shown to the user in the hint and in About.
 pub const FORMATS: &str = "PDF, DOCX, ODT, EPUB, RTF, TXT, MD, HTML, CSV, JSON, SRT, VTT";
 
+/// Image formats read with a vision model (see `llm::read_image`).
+pub const IMAGE_FORMATS: &str = "PNG, JPG, WEBP, GIF, BMP";
+
+/// Largest image sent to the model. Bigger files are refused with a readable message.
+pub const MAX_IMAGE_BYTES: u64 = 15 * 1024 * 1024;
+
+/// True for files that are read by OCR (a vision model) instead of `read_text`.
+pub fn is_image(path: &Path) -> bool {
+    image_mime(path).is_some()
+}
+
+/// MIME type of a supported image, from its extension.
+pub fn image_mime(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        _ => return None,
+    })
+}
+
 /// Reads the text of a document. Returns an error with a readable message when the
 /// format is unknown, the file cannot be parsed, or it holds no text (for example a scan).
 pub fn read_text(path: &Path) -> Result<String> {
@@ -710,6 +734,15 @@ mod tests {
     fn rtf_plain_text_and_hex() {
         let s = br"{\rtf1\ansi\ansicpg1250{\fonttbl{\f0 Arial;}}\f0 Zlut\'fd k\'f9\par Druh\'e1 \tab radka}";
         assert_eq!(rtf_text(s), "Zlutý ků\nDruhá \tradka");
+    }
+
+    #[test]
+    fn images_are_recognised_by_extension() {
+        assert_eq!(image_mime(Path::new("scan.JPG")), Some("image/jpeg"));
+        assert_eq!(image_mime(Path::new("page.png")), Some("image/png"));
+        assert!(is_image(Path::new("a.webp")));
+        assert!(!is_image(Path::new("a.pdf")));
+        assert!(!is_image(Path::new("a.tiff")));
     }
 
     #[test]

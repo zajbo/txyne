@@ -9,6 +9,10 @@ pub const DEFAULT_PROMPT: &str = "You are a professional translator. Translate t
 Preserve meaning, tone, formatting, line breaks, names and numbers. \
 Output only the translation: no explanations, no notes, no quotes.";
 
+pub const DEFAULT_IMAGE_PROMPT: &str = "Read all the text in this image exactly as written, in its original language, \
+keeping line breaks and reading order. Output only the text: no description, no comments, no translation. \
+If there is no text, output nothing.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Backend {
     /// Any OpenAI-compatible endpoint (Ollama, LM Studio, llama-server, cloud...).
@@ -66,6 +70,10 @@ pub struct Config {
     pub api_model: String,
     pub temperature: f32,
     pub system_prompt: String,
+    /// Vision model for reading images (OCR), taken from the API endpoint above.
+    pub image_model: String,
+    /// Instruction sent with every image.
+    pub image_prompt: String,
 
     // --- local engine ---
     pub engine_variant: EngineVariant,
@@ -117,6 +125,8 @@ impl Default for Config {
             api_model: String::new(),
             temperature: 0.2,
             system_prompt: DEFAULT_PROMPT.into(),
+            image_model: String::new(),
+            image_prompt: DEFAULT_IMAGE_PROMPT.into(),
             engine_variant: EngineVariant::Cpu,
             local_model: String::new(),
             ctx_size: 8192,

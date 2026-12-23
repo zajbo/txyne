@@ -4657,6 +4657,7 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "base64 0.22.1",
  "cpal",
  "dirs",
  "eframe",
