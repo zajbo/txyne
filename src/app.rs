@@ -360,14 +360,23 @@ impl TxyneApp {
         let tx = self.doc_tx.clone();
         let ctx = ctx.clone();
         let cfg = self.cfg.clone();
+        let engine = self.engine.clone();
         std::thread::spawn(move || {
-            let result = read_document(&path, &cfg);
+            let result = read_document(&path, &cfg, &engine);
             let _ = tx.send(DocRead { id, result });
             ctx.request_repaint();
         });
     }
 
     /// Saves the translation on screen. For one queued document the file goes next to its source.
+    /// Empties the input, output and file name, as the Clear button does.
+    fn clear_input(&mut self) {
+        self.input.clear();
+        self.output.clear();
+        self.doc_name = None;
+        self.error = None;
+    }
+
     fn save_current_translation(&mut self) {
         // One queued document: its own name. Otherwise (typed or pasted text) the last document's name.
         let source = match self.queue.as_slice() {
@@ -920,11 +929,6 @@ impl TxyneApp {
                     ui.horizontal(|ui| {
                         self.ui_mic(ui);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Clear").clicked() {
-                                self.input.clear();
-                                self.output.clear();
-                                self.doc_name = None;
-                            }
                             ui.label(RichText::new(format!("{} chars", self.input.chars().count())).weak().small());
                         });
                     });
@@ -959,6 +963,9 @@ impl TxyneApp {
                         if self.queue.len() <= 1 && ui.add_enabled(!self.output.is_empty(), egui::Button::new("Save")).clicked() {
                             self.save_current_translation();
                         }
+                        if self.queue.is_empty() && ui.button("Clear").clicked() {
+                            self.clear_input();
+                        }
                     });
                 });
             });
@@ -966,10 +973,48 @@ impl TxyneApp {
     }
 
     /// List of dropped documents: each one translated separately, with its own Copy and Save.
-    /// Model name shown while OCR runs: the image model, or the API model when none is set.
+    /// Model name shown while OCR runs: the OCR model, or the translation model when none is set.
     fn ocr_model_label(&self) -> String {
-        if self.cfg.image_model.is_empty() { self.cfg.api_model.clone() } else { self.cfg.image_model.clone() }
-            .chars().take(40).collect::<String>()
+        let name = if !self.cfg.image_model.is_empty() {
+            self.cfg.image_model.clone()
+        } else if self.cfg.backend == Backend::Api {
+            self.cfg.api_model.clone()
+        } else {
+            self.cfg.local_model.clone()
+        };
+        name.chars().take(40).collect::<String>()
+    }
+
+    /// "OCR/Vision Model" dropdown, one row of the Translation engine grid. Empty = the translation model.
+    fn ocr_model_row(&mut self, ui: &mut egui::Ui, changed: &mut bool) {
+        let models: Vec<String> = self.api_models.lock().unwrap().clone().unwrap_or_default();
+        let fetch_err = self.api_models.lock().unwrap().clone().err();
+        ui.label("OCR/Vision Model");
+        ui.horizontal(|ui| {
+            let shown = if self.cfg.image_model.is_empty() { "same as translation model".to_string() } else { self.cfg.image_model.clone() };
+            egui::ComboBox::from_id_salt("ocr_model").width(340.0).selected_text(shown).show_ui(ui, |ui| {
+                if ui.selectable_label(self.cfg.image_model.is_empty(), "same as translation model").clicked() {
+                    self.cfg.image_model.clear();
+                    *changed = true;
+                }
+                for m in &models {
+                    if ui.selectable_value(&mut self.cfg.image_model, m.clone(), m).changed() {
+                        *changed = true;
+                    }
+                }
+            });
+            if ui.small_button("⟳").on_hover_text("Load the model list from the endpoint").clicked() {
+                let (u, k, slot, ctx) = (self.cfg.api_url.clone(), self.cfg.api_key.clone(), self.api_models.clone(), self.ctx.clone());
+                std::thread::spawn(move || {
+                    *slot.lock().unwrap() = crate::llm::list_models(&u, &k).map_err(|e| e.to_string());
+                    ctx.request_repaint();
+                });
+            }
+            if let Some(e) = fetch_err {
+                err_label(ui, e);
+            }
+        });
+        ui.end_row();
     }
 
     fn ui_queue(&mut self, ui: &mut egui::Ui) {
@@ -1085,7 +1130,10 @@ impl TxyneApp {
             Some((i, QueueAction::Remove)) => {
                 self.queue.remove(i);
                 match self.selected {
-                    Some(sel) if sel == i => self.selected = None,
+                    Some(sel) if sel == i => {
+                        self.selected = None;
+                        self.clear_input();
+                    }
                     Some(sel) if sel > i => self.selected = Some(sel - 1),
                     _ => {}
                 }
@@ -1528,6 +1576,13 @@ impl TxyneApp {
                             }
                         });
                         ui.end_row();
+                        self.ocr_model_row(ui, &mut changed);
+                        ui.label("OCR timeout");
+                        ui.horizontal(|ui| {
+                            changed |= ui.add(egui::DragValue::new(&mut self.cfg.image_timeout_s).range(30..=36000).suffix(" s")).changed();
+                            ui.label(RichText::new("per image, slow CPUs need more").weak().small());
+                        });
+                        ui.end_row();
                     });
                     let list = self.api_models.lock().unwrap().clone();
                     match list {
@@ -1609,6 +1664,7 @@ impl TxyneApp {
                             });
                         ui.end_row();
 
+                        self.ocr_model_row(ui, &mut changed);
                         ui.label("Context size");
                         ui.horizontal(|ui| {
                             let max = self.model_ctx_max().unwrap_or(32768).max(2048);
@@ -1670,47 +1726,6 @@ impl TxyneApp {
                 }
             }
 
-            section(ui, "OCR");
-            let models: Vec<String> = self.api_models.lock().unwrap().clone().unwrap_or_default();
-            let fetch_err = self.api_models.lock().unwrap().clone().err();
-            egui::Grid::new("ocr_eng").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                ui.label("OCR/Vision Model");
-                ui.horizontal(|ui| {
-                    let shown = if self.cfg.image_model.is_empty() { "— choose —".to_string() } else { self.cfg.image_model.clone() };
-                    egui::ComboBox::from_id_salt("ocr_model").width(340.0).selected_text(shown).show_ui(ui, |ui| {
-                        for m in &models {
-                            changed |= ui.selectable_value(&mut self.cfg.image_model, m.clone(), m).changed();
-                        }
-                    });
-                    if ui.small_button("⟳").on_hover_text("Load the model list from the endpoint").clicked() {
-                        let (u, k, slot, ctx) = (self.cfg.api_url.clone(), self.cfg.api_key.clone(), self.api_models.clone(), self.ctx.clone());
-                        std::thread::spawn(move || {
-                            *slot.lock().unwrap() = llm::list_models(&u, &k).map_err(|e| e.to_string());
-                            ctx.request_repaint();
-                        });
-                    }
-                });
-                ui.end_row();
-                if self.cfg.backend == Backend::Local {
-                    ui.label("OCR endpoint");
-                    { let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.api_url).desired_width(360.0)); changed |= r.changed() | field_menu(&r, &mut self.cfg.api_url); }
-                    ui.end_row();
-                    ui.label("OCR API key");
-                    { let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.api_key).password(true).hint_text("optional").desired_width(360.0)); changed |= r.changed() | field_menu(&r, &mut self.cfg.api_key); }
-                    ui.end_row();
-                }
-                ui.label("OCR timeout");
-                ui.horizontal(|ui| {
-                    changed |= ui.add(egui::DragValue::new(&mut self.cfg.image_timeout_s).range(30..=36000).suffix(" s")).changed();
-                    ui.label(RichText::new("per image, slow CPUs need more").weak().small());
-                });
-                ui.end_row();
-            });
-            if let Some(e) = fetch_err {
-                err_label(ui, e);
-            }
-            ui.label(RichText::new("Images are read by a vision model on the API endpoint (Ollama, LM Studio or a cloud API), also when translation runs on your own engine. Choose a model that accepts images.").weak().small());
-
             section(ui, "Generation");
             egui::Grid::new("gen").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 ui.label("Temperature");
@@ -1730,11 +1745,14 @@ impl TxyneApp {
                 ui.end_row();
                 ui.label("OCR/Vision prompt");
                 ui.vertical(|ui| {
-                    changed |= ui.add(egui::TextEdit::multiline(&mut self.cfg.image_prompt).desired_width(520.0).desired_rows(4)).changed();
-                    if ui.small_button("Reset").clicked() {
-                        self.cfg.image_prompt = crate::config::DEFAULT_IMAGE_PROMPT.into();
-                        changed = true;
-                    }
+                    changed |= ui.add(egui::TextEdit::multiline(&mut self.cfg.image_prompt).desired_width(520.0).desired_rows(5)).changed();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Sent with every image").weak().small());
+                        if ui.small_button("Reset").clicked() {
+                            self.cfg.image_prompt = crate::config::DEFAULT_IMAGE_PROMPT.into();
+                            changed = true;
+                        }
+                    });
                 });
                 ui.end_row();
             });
@@ -2417,15 +2435,32 @@ fn output_ext_for(name: &str) -> String {
 }
 
 /// Reads a dropped file: images through the vision model (OCR), everything else by `docs`.
-fn read_document(path: &std::path::Path, cfg: &crate::config::Config) -> Result<String, String> {
-    let result = read_document_inner(path, cfg);
+fn read_document(path: &std::path::Path, cfg: &crate::config::Config, engine: &crate::engine::Engine) -> Result<String, String> {
+    let result = read_document_inner(path, cfg, engine);
     if let Err(e) = &result {
         log::error!("reading {}: {e}", path.display());
     }
     result
 }
 
-fn read_document_inner(path: &std::path::Path, cfg: &crate::config::Config) -> Result<String, String> {
+/// Where images are read: the API endpoint, or the own engine that also translates.
+/// The OCR model is used when set; otherwise the translation model.
+fn ocr_endpoint(cfg: &crate::config::Config, engine: &crate::engine::Engine) -> Result<(String, String, String), String> {
+    let chosen = cfg.image_model.clone();
+    match cfg.backend {
+        Backend::Api => {
+            let model = if chosen.is_empty() { cfg.api_model.clone() } else { chosen };
+            Ok((cfg.api_url.clone(), cfg.api_key.clone(), model))
+        }
+        Backend::Local => {
+            engine.ensure_running(cfg).map_err(|e| e.to_string())?;
+            let model = if chosen.is_empty() { cfg.local_model.clone() } else { chosen };
+            Ok((crate::engine::Engine::base_url(cfg), String::new(), model))
+        }
+    }
+}
+
+fn read_document_inner(path: &std::path::Path, cfg: &crate::config::Config, engine: &crate::engine::Engine) -> Result<String, String> {
     if !crate::docs::is_image(path) {
         return crate::docs::read_text(path).map_err(|e| e.to_string());
     }
@@ -2435,17 +2470,14 @@ fn read_document_inner(path: &std::path::Path, cfg: &crate::config::Config) -> R
     }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let mime = crate::docs::image_mime(path).unwrap_or("image/png");
-    if cfg.image_model.is_empty() {
-        return Err("Choose an OCR/Vision model in Settings › Translation engine.".into());
-    }
-    let model = cfg.image_model.clone();
+    let (base, key, model) = ocr_endpoint(cfg, engine)?;
     let prompt = if cfg.image_prompt.trim().is_empty() {
         crate::config::DEFAULT_IMAGE_PROMPT.to_string()
     } else {
         cfg.image_prompt.clone()
     };
     let timeout = std::time::Duration::from_secs(u64::from(cfg.image_timeout_s.max(30)));
-    crate::llm::read_image(&cfg.api_url, &cfg.api_key, &model, &prompt, &bytes, mime, timeout)
+    crate::llm::read_image(&base, &key, &model, &prompt, &bytes, mime, timeout)
         .map_err(|e| e.to_string())
 }
 
