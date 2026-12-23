@@ -886,7 +886,7 @@ impl TxyneApp {
         let avail = ui.available_size();
         let queue_h = if self.queue.is_empty() { 0.0 } else { 36.0 + queue_list_h(self.queue.len()) };
         // The controls row under the input is hidden while the queue is shown.
-        let bottom = if self.queue.is_empty() { 70.0 } else { 40.0 };
+        let bottom = if self.queue.is_empty() { 98.0 } else { 68.0 };
         let pane_h = (avail.y - bottom - queue_h).max(120.0);
         let pane_w = (avail.x - 12.0) / 2.0;
         ui.horizontal_top(|ui| {
@@ -904,6 +904,19 @@ impl TxyneApp {
                         if self.focus_input {
                             r.request_focus();
                             self.focus_input = false;
+                        }
+                    });
+                });
+                // Clear sits right under the source field, level with Copy/Preview/Save under the translation.
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // With several files listed, "Clear list" is the way to empty them.
+                        let can_clear = self.queue.len() <= 1 && !self.busy;
+                        if ui.add_enabled(can_clear, egui::Button::new("Clear")).clicked() {
+                            self.queue.clear();
+                            self.queue_auto = false;
+                            self.selected = None;
+                            self.clear_input();
                         }
                     });
                 });
@@ -930,9 +943,6 @@ impl TxyneApp {
                     ui.horizontal(|ui| {
                         self.ui_mic(ui);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Clear").clicked() {
-                                self.clear_input();
-                            }
                             ui.label(RichText::new(format!("{} chars", self.input.chars().count())).weak().small());
                         });
                     });
@@ -974,6 +984,20 @@ impl TxyneApp {
     }
 
     /// List of dropped documents: each one translated separately, with its own Copy and Save.
+    /// Starts the download of the chosen local model's vision projector, when it is missing and its source is known.
+    fn fetch_projector_if_missing(&mut self) {
+        let model = self.cfg.image_model.clone();
+        if crate::models::mmproj_for(&model).is_some() {
+            return;
+        }
+        if let Some(repo) = crate::models::repo_of(&model) {
+            let running = self.downloads.iter().any(|(r, p)| *r == repo && !p.finished.load(Ordering::Relaxed));
+            if !running {
+                self.start_model_download(repo, model);
+            }
+        }
+    }
+
     /// Model name shown while OCR runs: the OCR model, or the translation model when none is set.
     fn ocr_model_label(&self) -> String {
         let name = if !self.cfg.image_model.is_empty() {
@@ -1015,6 +1039,7 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
         ui.label("OCR/Vision Model");
         ui.horizontal(|ui| {
             let shown = if self.cfg.image_model.is_empty() { "same as translation model".to_string() } else { self.cfg.image_model.clone() };
+            let mut picked = false;
             egui::ComboBox::from_id_salt("ocr_model").width(340.0).selected_text(shown).show_ui(ui, |ui| {
                 if ui.selectable_label(self.cfg.image_model.is_empty(), "same as translation model").clicked() {
                     self.cfg.image_model.clear();
@@ -1023,9 +1048,31 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                 for m in &models {
                     if ui.selectable_value(&mut self.cfg.image_model, m.clone(), m).changed() {
                         *changed = true;
+                        picked = true;
                     }
                 }
             });
+            if picked && !api {
+                self.fetch_projector_if_missing();
+            }
+            if !api && !self.cfg.image_model.is_empty() && crate::models::mmproj_for(&self.cfg.image_model).is_none() {
+                let repo = crate::models::repo_of(&self.cfg.image_model);
+                let download = repo.as_ref().and_then(|r| self.downloads.iter().rev().find(|(x, _)| x == r).map(|(_, p)| p.clone()));
+                match download {
+                    Some(p) if !p.finished.load(Ordering::Relaxed) => bar(ui, p.fraction(), 220.0, p.label()),
+                    Some(p) if p.error().is_some() => {
+                        err_label(ui, format!("Projector download failed: {}", p.error().unwrap_or_default()));
+                    }
+                    _ if repo.is_some() => {
+                        ui.label(RichText::new("no projector (mmproj) for this model").small().color(Color32::LIGHT_RED))
+                            .on_hover_text("The model's repository may not offer one, so it cannot read images. Choose a vision model.");
+                    }
+                    _ => {
+                        ui.label(RichText::new("no projector, source unknown").small().color(Color32::LIGHT_RED))
+                            .on_hover_text("This model was copied in by hand or downloaded by an older version. Download it again in the Models tab (a finished model file is not fetched twice), or put its mmproj-*.gguf into the models folder.");
+                    }
+                }
+            }
             if api && ui.small_button("⟳").on_hover_text("Load the model list from the endpoint").clicked() {
                 let (u, k, slot, ctx) = (self.cfg.api_url.clone(), self.cfg.api_key.clone(), self.api_models.clone(), self.ctx.clone());
                 std::thread::spawn(move || {

@@ -117,6 +117,7 @@ pub fn download_model(repo: String, pattern: String, p: Arc<Progress>) {
     let r = (|| -> anyhow::Result<()> {
         p.set_label(&format!("Resolving {repo}…"));
         let mut files = hf_resolve(&repo, &pattern)?;
+        let main_name = files.first().map(|f| f.0.rsplit('/').next().unwrap_or(&f.0).to_string());
         if let Some(first) = files.first() {
             let main = first.0.rsplit('/').next().unwrap_or(&first.0).to_string();
             match hf_mmproj(&repo, &main) {
@@ -141,6 +142,10 @@ pub fn download_model(repo: String, pattern: String, p: Arc<Progress>) {
             let url = format!("https://huggingface.co/{repo}/resolve/main/{path}");
             download::download(&url, &dest, &p, base)?;
             base += size;
+        }
+        // Remember where the model came from, so its vision projector can be fetched later.
+        if let Some(main) = main_name {
+            let _ = std::fs::write(models_dir().join(format!("{main}.repo")), repo.as_bytes());
         }
         Ok(())
     })();
@@ -183,6 +188,14 @@ fn name_tokens(name: &str) -> std::collections::HashSet<String> {
         })
         .map(String::from)
         .collect()
+}
+
+/// The Hugging Face repository a downloaded model came from (recorded at download time).
+pub fn repo_of(model_file: &str) -> Option<String> {
+    std::fs::read_to_string(models_dir().join(format!("{model_file}.repo")))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// The folder for downloaded models (for messages).
