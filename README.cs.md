@@ -63,6 +63,7 @@ Překládá pomocí umělé inteligence, která běží **ve vašem počítači*
 * **Formáty:** PDF, DOCX, ODT, EPUB, RTF, HTML, TXT, MD, CSV, JSON, SRT, VTT a obrázky PNG, JPG, WEBP, GIF, BMP (každý až 15 MB).
 * **Text se čte přímo** z dokumentů s textovou vrstvou. Soubory bez textu (skeny, fotky) jdou do **modelu OCR/Vision**.
 * **Naskenovaná PDF:** každá stránka s obrázkem se přečte vizuálním modelem v pořadí stránek. Tabulky zůstanou tabulkami (Markdown).
+* **PDF s rozložením (volitelné):** nainstalujte **BabelDOC** v *About → PDF with layout (BabelDOC) → Install*. Přeloží PDF a zachová obrázky, tabulky a sloupce. Když přetáhnete PDF bez něj, Txyne se na instalaci zeptá. Vypnete ho v *Settings → PDF translation*. Skeny jdou dál do modelu OCR/Vision. Překlad použije model, který jste zvolili.
 * **Výběr modelu:** v *Settings → Translation engine → OCR/Vision Model*, nebo v rozbalovacím seznamu vlevo od **Translate**. Prázdné pole znamená „stejný jako překladový model“, což funguje jen tehdy, když model umí vidět obrázky.
 * **Lokální engine:** model OCR potřebuje svůj vision projector (soubor `mmproj`). Txyne ho stáhne spolu s modelem. Doporučené: `ornith-ai/Ornith-1.5-9B-GGUF:Q4_K_M` nebo `empero-ai/Qwythos-9B-v2-GGUF:Q4_K_M`. Modely jen pro text (např. Hy-MT3) obrázky nečtou.
 * **Omezení:** text nakreslený jako vektorová grafika bez textové vrstvy, skeny ve formátu CCITT a JPEG 2000 se nečtou. PDF s částí textu a částí skenů se čte jen podle textové vrstvy; obrázky se použijí, jen když PDF žádný text neobsahuje.
@@ -89,6 +90,8 @@ Fungují jen modely z [huggingface.co/istupakov](https://huggingface.co/istupako
 ## Vaše data
 
 Vše je v jedné složce: `%LOCALAPPDATA%\Txyne` (nastavení `config.toml`, log `txyne.log`, engine, modely, hlas). Log otevřete v *About → Log*. Smažete ji a po programu nic nezůstane. Texty se nikam neposílají. Internet se používá jen ke stažení modelů a enginu a ke kontrole aktualizací.
+
+BabelDOC (volitelné) je v `%LOCALAPPDATA%\Txyne\babeldoc` (vlastní Python a balíček). Jeho model rozložení a fonty jsou v `%USERPROFILE%\.cache\babeldoc`, tedy mimo složku Txyne. Odstraníte ho i s nimi v *About → PDF with layout (BabelDOC) → Remove*. Pokud smažete jen složku Txyne, složka `.cache\babeldoc` zůstane.
 
 ## Pro firmu: vlastní jméno, logo a barva
 

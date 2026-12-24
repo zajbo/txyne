@@ -56,14 +56,19 @@ pub fn ready() -> bool {
     installed_version().is_some()
 }
 
+/// Interpreter flags for every Python run here. `-I` ignores PYTHON* environment variables and the
+/// user's site-packages folder, so nothing outside our folder can change what runs. `-X utf8` replaces
+/// the PYTHONUTF8 variable that `-I` would ignore.
+const PY_FLAGS: [&str; 3] = ["-I", "-X", "utf8"];
+
 fn command(exe: &Path) -> Command {
     let mut c = Command::new(exe);
+    c.args(PY_FLAGS);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         c.creation_flags(CREATE_NO_WINDOW);
     }
-    c.env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
     c
 }
 
@@ -132,12 +137,22 @@ fn install_inner(p: &Progress) -> Result<()> {
     p.set_label("Installing pip…");
     let get_pip = py.join("get-pip.py");
     download::download(GET_PIP_URL, &get_pip, p, 0)?;
-    run_python(&[get_pip.to_str().unwrap_or("get-pip.py"), "--no-warn-script-location"], &log)?;
+    // pip keeps its downloads in a folder of ours (not in the user's pip cache), removed when done.
+    let pip_cache = root.join("pip-cache");
+    let pip_cache_arg = pip_cache.to_string_lossy().to_string();
+    run_python(
+        &[get_pip.to_str().unwrap_or("get-pip.py"), "--isolated", "--cache-dir", &pip_cache_arg, "--no-warn-script-location"],
+        &log,
+    )?;
     let _ = std::fs::remove_file(&get_pip);
 
     p.set_label(&format!("Installing BabelDOC {BABELDOC_VERSION} (a few minutes)…"));
     let pkg = format!("babeldoc=={BABELDOC_VERSION}");
-    run_python(&["-m", "pip", "install", "--no-warn-script-location", "--disable-pip-version-check", &pkg], &log)?;
+    run_python(
+        &["-m", "pip", "install", "--isolated", "--cache-dir", &pip_cache_arg, "--no-warn-script-location", "--disable-pip-version-check", &pkg],
+        &log,
+    )?;
+    let _ = std::fs::remove_dir_all(&pip_cache);
 
     // Downloads the layout model and fonts now, so the first translation is not slow.
     // If this fails, BabelDOC tries again on the first translation.
@@ -147,6 +162,23 @@ fn install_inner(p: &Progress) -> Result<()> {
     }
 
     std::fs::write(root.join(VERSION_FILE), BABELDOC_VERSION)?;
+    Ok(())
+}
+
+/// BabelDOC's own cache (layout model, fonts). It sits in the user's profile, next to `.cache`.
+pub fn cache_dir() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".cache").join("babeldoc"))
+}
+
+/// Deletes the BabelDOC installation and its cache. Safe to call when nothing is installed.
+pub fn remove() -> Result<()> {
+    let _ = std::fs::remove_file(dir().join(VERSION_FILE));
+    std::fs::remove_dir_all(dir()).with_context(|| format!("Cannot delete {}", dir().display()))?;
+    if let Some(cache) = cache_dir() {
+        if cache.exists() {
+            std::fs::remove_dir_all(&cache).with_context(|| format!("Cannot delete {}", cache.display()))?;
+        }
+    }
     Ok(())
 }
 
@@ -178,6 +210,8 @@ pub fn translate(
     std::fs::create_dir_all(&out)?;
     let input = work.join("input.pdf");
     std::fs::copy(src, &input).with_context(|| format!("Cannot read {}", src.display()))?;
+    let babel_work = work.join("babel-work");
+    std::fs::create_dir_all(&babel_work)?;
     let log = work.join("babeldoc.log");
     let key = if key.is_empty() { "txyne" } else { key };
 
@@ -194,6 +228,7 @@ pub fn translate(
             "--openai-api-key", key,
             "--openai-model", model,
             "--output", out.to_str().unwrap_or("out"),
+            "--working-dir", babel_work.to_str().unwrap_or("babel-work"),
             "--no-watermark",
             "--no-dual",
             "--pool-max-workers", "4",

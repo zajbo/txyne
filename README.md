@@ -63,6 +63,7 @@ It translates text with an AI model that lives **on your PC**, so your texts sta
 * **Formats:** PDF, DOCX, ODT, EPUB, RTF, HTML, TXT, MD, CSV, JSON, SRT, VTT, and images PNG, JPG, WEBP, GIF, BMP (up to 15 MB each).
 * **Text is read directly** from documents with a text layer. Files with no text (scans, photos) go to the **OCR/Vision model**.
 * **Scanned PDFs:** each page that holds a picture is read by the vision model, in page order. Tables stay tables (Markdown).
+* **PDF with layout (optional):** install **BabelDOC** from *About → PDF with layout (BabelDOC) → Install*. It translates a PDF and keeps its pictures, tables and columns. Txyne asks you when you first drop a PDF without it. Turn it off in *Settings → PDF translation*. Scans still go to the OCR/Vision model. The translation uses the model you chose.
 * **Choose the model** in *Settings → Translation engine → OCR/Vision Model*, or in the dropdown left of **Translate**. Empty means "same as translation model", which only works if that model can see images.
 * **Local engine:** the OCR model needs its vision projector (`mmproj` file). Txyne downloads it together with the model. Recommended: `ornith-ai/Ornith-1.5-9B-GGUF:Q4_K_M` or `empero-ai/Qwythos-9B-v2-GGUF:Q4_K_M`. Text-only models (for example Hy-MT3) cannot read images.
 * **Limits:** text drawn as vector graphics without a text layer, CCITT and JPEG 2000 scans are not read. A PDF that has some text and some scanned pages is read by the text layer only; the pictures are used only when the PDF has no text at all.
@@ -100,6 +101,8 @@ Only models from [huggingface.co/istupakov](https://huggingface.co/istupakov?sea
 ## Your data
 
 Everything is stored in one folder: `%LOCALAPPDATA%\Txyne` (settings `config.toml`, log `txyne.log`, engine, models, voice). The log can be opened from *About → Log*. Delete it to remove all traces. Texts are never uploaded. The only internet traffic is downloading models/engine and checking for updates.
+
+BabelDOC (optional) lives in `%LOCALAPPDATA%\Txyne\babeldoc` (its own Python and the package). Its layout model and fonts are kept in `%USERPROFILE%\.cache\babeldoc`, which is outside the Txyne folder. To remove both, use *About → PDF with layout (BabelDOC) → Remove*. Deleting only the Txyne folder leaves the `.cache\babeldoc` folder behind.
 
 ## For your company: your own name, logo and colour
 

@@ -126,6 +126,10 @@ pub struct TxyneApp {
     babel_offer: Option<Vec<std::path::PathBuf>>,
     /// The user chose not to install BabelDOC when offered.
     babel_declined: bool,
+    /// Remove asked for in About; waiting for the user's confirmation.
+    babel_confirm_remove: bool,
+    /// Last error of a removal, shown in About.
+    babel_remove_error: Option<String>,
     voice_dl: Option<Arc<Progress>>,
     local: Vec<models::LocalModel>,
     custom_repo: String,
@@ -267,6 +271,8 @@ impl TxyneApp {
             babel_dl: None,
             babel_offer: None,
             babel_declined: false,
+            babel_confirm_remove: false,
+            babel_remove_error: None,
             voice_dl: None,
             local: models::local_models(),
             custom_repo: DEFAULT_MODEL.into(),
@@ -2408,9 +2414,30 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                         if ui.small_button(txt).clicked() {
                             self.start_babel_install();
                         }
+                        if babel_ver.is_some() && ui.small_button("Remove").clicked() {
+                            self.babel_confirm_remove = true;
+                        }
                     }
                 }
             });
+            if self.babel_confirm_remove {
+                ui.label(RichText::new("Delete BabelDOC from Txyne's data folder and its layout-model cache in your user profile (.cache\\babeldoc)? Txyne can download it again later.").small());
+                ui.horizontal(|ui| {
+                    if ui.small_button("Yes, delete").clicked() {
+                        self.babel_confirm_remove = false;
+                        self.babel_remove_error = match crate::babeldoc::remove() {
+                            Ok(()) => None,
+                            Err(e) => Some(format!("{e:#}")),
+                        };
+                    }
+                    if ui.small_button("Cancel").clicked() {
+                        self.babel_confirm_remove = false;
+                    }
+                });
+            }
+            if let Some(e) = &self.babel_remove_error {
+                err_label(ui, e);
+            }
             section(ui, "Log");
             ui.label(RichText::new(format!("Errors are written to {}", crate::applog::path().display())).weak().small());
             if ui.button("Open log file").clicked() {
