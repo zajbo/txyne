@@ -11,6 +11,7 @@ mod docs;
 mod export;
 mod keepfmt;
 mod pdfkeep;
+mod pdfview;
 mod scanpdf;
 mod download;
 mod engine;

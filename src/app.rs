@@ -101,6 +101,14 @@ pub struct TxyneApp {
     doc_name: Option<String>,
     /// "Save with format" is running: its result (the saved file name, or an error).
     keep_rx: Option<Receiver<Result<String, String>>>,
+    /// Source PDF shown on the left of the Translate tab (page pictures).
+    pdf_src: Option<crate::pdfview::PdfView>,
+    /// Translated PDF from "Save with format", shown on the right.
+    pdf_out: Option<crate::pdfview::PdfView>,
+    /// Source file that `pdf_out` belongs to.
+    pdf_out_src: Option<std::path::PathBuf>,
+    /// (source, target) of a PDF "Save with format" that is running.
+    keep_pdf_pending: Option<(std::path::PathBuf, std::path::PathBuf)>,
     /// Progress text of that job, written by its worker thread.
     keep_phase: Arc<Mutex<String>>,
     /// Name of the file the last "Save with format" wrote.
@@ -256,6 +264,10 @@ impl TxyneApp {
             doc_rx,
             doc_name: None,
             keep_rx: None,
+            pdf_src: None,
+            pdf_out: None,
+            pdf_out_src: None,
+            keep_pdf_pending: None,
             keep_phase: Arc::new(Mutex::new(String::new())),
             keep_status: None,
             last_source: None,
@@ -516,6 +528,9 @@ impl TxyneApp {
         let hint = self.detected.as_ref().map(|d| d.code.to_string()).unwrap_or_default();
         if let Ok(mut p) = self.keep_phase.lock() {
             *p = "Starting…".into();
+        }
+        if ext == "pdf" {
+            self.keep_pdf_pending = Some((source.clone(), dst.clone()));
         }
         let (tx, rx) = channel();
         self.keep_rx = Some(rx);
@@ -901,8 +916,13 @@ impl TxyneApp {
                 Ok(name) => {
                     self.keep_status = Some(name);
                     self.error = None;
+                    if let Some((src, dst)) = self.keep_pdf_pending.take() {
+                        self.pdf_out = Some(crate::pdfview::start(&dst, &self.ctx));
+                        self.pdf_out_src = Some(src);
+                    }
                 }
                 Err(e) => {
+                    self.keep_pdf_pending = None;
                     self.keep_status = None;
                     self.error = Some(e);
                 }
@@ -995,6 +1015,7 @@ impl TxyneApp {
 
     fn ui_translate(&mut self, ui: &mut egui::Ui) {
         self.update_detection();
+        self.update_pdf_views(ui.ctx());
         // Language bar
         ui.horizontal(|ui| {
             // Source language: model auto-detection, or a manual list.
@@ -1072,6 +1093,10 @@ impl TxyneApp {
                 ui.set_width(pane_w);
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     egui::ScrollArea::vertical().id_salt("in").max_height(pane_h - 16.0).show(ui, |ui| {
+                        if let Some(view) = self.pdf_src.as_ref() {
+                            crate::pdfview::show(ui, view, pane_w - 24.0);
+                            return;
+                        }
                         let te = egui::TextEdit::multiline(&mut self.input)
                             .hint_text("Type, paste, or click 🎤 and speak…")
                             .desired_width(f32::INFINITY)
@@ -1128,6 +1153,13 @@ impl TxyneApp {
                 ui.set_width(pane_w);
                 egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).show(ui, |ui| {
                     egui::ScrollArea::vertical().id_salt("out").max_height(pane_h - 16.0).stick_to_bottom(self.busy).show(ui, |ui| {
+                        if let Some(view) = self.pdf_out.as_ref() {
+                            crate::pdfview::show(ui, view, pane_w - 24.0);
+                            return;
+                        }
+                        if self.pdf_src.is_some() {
+                            ui.label(RichText::new("The translated PDF with its layout appears here after Save with format. Below is the plain text translation.").weak().small());
+                        }
                         let mut shown = self.output.as_str();
                         let te = egui::TextEdit::multiline(&mut shown)
                             .hint_text("Translation")
@@ -1181,6 +1213,36 @@ impl TxyneApp {
                 ui.set_width(width);
                 self.ui_queue(ui);
             });
+        }
+    }
+
+    /// Keeps the PDF page views in step with the queue: the single dropped PDF on the left,
+    /// its translated file (after "Save with format") on the right.
+    fn update_pdf_views(&mut self, ctx: &egui::Context) {
+        let wanted = self
+            .queue
+            .first()
+            .filter(|_| self.queue.len() == 1)
+            .map(|d| d.source.clone())
+            .filter(|p| is_pdf(p))
+            .filter(|_| crate::babeldoc::ready());
+        match wanted {
+            Some(p) if self.pdf_src.as_ref().is_none_or(|v| v.path != p) => {
+                self.pdf_src = Some(crate::pdfview::start(&p, ctx));
+            }
+            Some(_) => {}
+            None => self.pdf_src = None,
+        }
+        let cur = self.pdf_src.as_ref().map(|v| v.path.clone());
+        if self.pdf_out_src != cur {
+            self.pdf_out = None;
+            self.pdf_out_src = None;
+        }
+        if let Some(v) = self.pdf_src.as_mut() {
+            crate::pdfview::poll(v, ctx);
+        }
+        if let Some(v) = self.pdf_out.as_mut() {
+            crate::pdfview::poll(v, ctx);
         }
     }
 

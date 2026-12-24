@@ -268,6 +268,43 @@ pub fn translate(
     result
 }
 
+/// Renders every page of `pdf` to a PNG in `out`, at `dpi`, with PyMuPDF from BabelDOC's Python.
+/// Returns the files in page order. Used to show the PDF pages in the Translate tab.
+pub fn render_pages(pdf: &Path, out: &Path, dpi: u32) -> Result<Vec<PathBuf>> {
+    if !ready() {
+        bail!("BabelDOC is not installed. Install it in About to see PDF pages.");
+    }
+    std::fs::create_dir_all(out)?;
+    // One line per statement; no backslash continuation, which would strip the indentation.
+    let script = "import sys, pymupdf\ndoc = pymupdf.open(sys.argv[1])\nfor i, page in enumerate(doc): page.get_pixmap(dpi=int(sys.argv[3])).save(sys.argv[2] + '/page-%03d.png' % (i + 1))\n";
+    let log = out.join("render.log");
+    let out_log = std::fs::File::create(&log)?;
+    let err_log = out_log.try_clone()?;
+    let status = command(&python_exe())
+        .args(["-c", script])
+        .arg(pdf)
+        .arg(out)
+        .arg(dpi.to_string())
+        .stdin(Stdio::null())
+        .stdout(out_log)
+        .stderr(err_log)
+        .status()
+        .context("Cannot start BabelDOC's Python")?;
+    if !status.success() {
+        bail!("Cannot read the PDF pages:\n{}", tail(&log));
+    }
+    let mut pages: Vec<PathBuf> = std::fs::read_dir(out)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("page-") && n.ends_with(".png")))
+        .collect();
+    pages.sort();
+    if pages.is_empty() {
+        bail!("The PDF has no pages");
+    }
+    Ok(pages)
+}
+
 /// The translated-only PDF that BabelDOC writes into `dir` (its name ends in `.mono.pdf`).
 fn find_mono_pdf(dir: &Path) -> Option<PathBuf> {
     std::fs::read_dir(dir)
