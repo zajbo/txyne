@@ -108,6 +108,8 @@ pub struct Config {
     pub theme: String,
     /// Manually chosen source language when auto_detect is off.
     pub source_lang: String,
+    /// Translate PDFs with BabelDOC (keeps the layout) when it is installed.
+    pub pdf_babeldoc: bool,
 }
 
 impl Default for Config {
@@ -151,6 +153,7 @@ impl Default for Config {
             auto_detect: true,
             theme: "dark".into(),
             source_lang: "cs".into(),
+            pdf_babeldoc: true,
         }
     }
 }

@@ -120,6 +120,12 @@ pub struct TxyneApp {
     hw_rx: Option<Receiver<HwInfo>>,
     downloads: Vec<(String, Arc<Progress>)>,
     engine_dl: Option<Arc<Progress>>,
+    /// BabelDOC install progress (About).
+    babel_dl: Option<Arc<Progress>>,
+    /// Files dropped while BabelDOC is missing: waiting for the user's answer.
+    babel_offer: Option<Vec<std::path::PathBuf>>,
+    /// The user chose not to install BabelDOC when offered.
+    babel_declined: bool,
     voice_dl: Option<Arc<Progress>>,
     local: Vec<models::LocalModel>,
     custom_repo: String,
@@ -258,6 +264,9 @@ impl TxyneApp {
             hw_rx: None,
             downloads: Vec::new(),
             engine_dl: None,
+            babel_dl: None,
+            babel_offer: None,
+            babel_declined: false,
             voice_dl: None,
             local: models::local_models(),
             custom_repo: DEFAULT_MODEL.into(),
@@ -340,6 +349,87 @@ impl TxyneApp {
         }
         let src = self.source_code();
         lang::smart_target(&src, &self.cfg.primary_lang, &self.cfg.secondary_lang)
+    }
+
+    /// A dropped PDF while BabelDOC is missing waits for the user's answer; anything else starts at once.
+    fn offer_or_start(&mut self, ctx: &egui::Context, paths: Vec<std::path::PathBuf>) {
+        let has_pdf = paths.iter().any(|p| is_pdf(p));
+        if has_pdf && !crate::babeldoc::ready() && !self.babel_declined {
+            match self.babel_offer.as_mut() {
+                Some(list) => list.extend(paths),
+                None => self.babel_offer = Some(paths),
+            }
+            return;
+        }
+        self.start_documents(ctx, paths);
+    }
+
+    /// Asks once whether to install BabelDOC for PDF layout. Yes installs it and then starts the files.
+    fn ui_babel_offer(&mut self, ctx: &egui::Context) {
+        if self.babel_offer.is_none() {
+            return;
+        }
+        let installing = self.babel_dl.as_ref().is_some_and(|p| !p.finished.load(Ordering::Relaxed));
+        let failed = self.babel_dl.as_ref().and_then(|p| p.error());
+        if crate::babeldoc::ready() {
+            // Installed (now or earlier): the waiting files go on.
+            if let Some(paths) = self.babel_offer.take() {
+                self.start_documents(ctx, paths);
+            }
+            return;
+        }
+        let mut answer: Option<bool> = None; // Some(true) = install, Some(false) = not now
+        egui::Window::new("PDF with layout")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("A PDF was dropped in. Txyne can translate PDFs and keep their layout (pictures, tables, columns) with BabelDOC.");
+                ui.label(RichText::new("BabelDOC is a separate download, a few hundred MB, needed only once. It runs on your computer.").weak().small());
+                ui.add_space(8.0);
+                if installing {
+                    if let Some(p) = &self.babel_dl {
+                        bar(ui, p.fraction(), 360.0, p.label());
+                    }
+                    return;
+                }
+                if let Some(e) = &failed {
+                    err_label(ui, e);
+                }
+                ui.horizontal(|ui| {
+                    if ui.button(if failed.is_some() { "Try again" } else { "Download BabelDOC" }).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Not now, translate without layout").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        match answer {
+            Some(true) => self.start_babel_install(),
+            Some(false) => {
+                self.babel_declined = true;
+                if let Some(paths) = self.babel_offer.take() {
+                    self.start_documents(ctx, paths);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn start_babel_install(&mut self) {
+        let p = Progress::new("Starting…");
+        self.babel_dl = Some(p.clone());
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let p2 = p.clone();
+            let h = std::thread::spawn(move || crate::babeldoc::install(p2));
+            while !h.is_finished() {
+                ctx.request_repaint();
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            ctx.request_repaint();
+        });
     }
 
     /// Files dropped on the window. One file goes into the input field; several go into the queue.
@@ -2024,6 +2114,10 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
             changed |= ui.checkbox(&mut self.cfg.close_to_tray, "Close button hides to tray (otherwise it quits and frees RAM)").changed();
             changed |= ui.checkbox(&mut self.cfg.hide_on_minimize, "Hide to system tray when minimized").changed();
 
+            section(ui, "PDF translation");
+            changed |= ui.checkbox(&mut self.cfg.pdf_babeldoc, "Keep the layout of PDFs with BabelDOC (when it is installed in About)").changed();
+            ui.label(RichText::new("When off, or when BabelDOC is not installed, PDFs are translated as plain text in the built-in way.").weak().small());
+            ui.add_space(8.0);
             section(ui, "Voice input");
             changed |= ui.checkbox(&mut self.cfg.voice_enabled, "Enable push-to-talk (speech model runs on CPU)").changed();
             ui.horizontal(|ui| {
@@ -2293,6 +2387,30 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                     ui.end_row();
                 }
             });
+            section(ui, "PDF with layout (BabelDOC)");
+            ui.label(RichText::new("Optional. Translates PDFs and keeps their layout. Downloads Python and BabelDOC into the program's data folder (a few hundred MB, once). Runs with the translation model you chose.").weak().small());
+            ui.add_space(6.0);
+            let babel_ver = crate::babeldoc::installed_version();
+            ui.horizontal(|ui| {
+                match &self.babel_dl {
+                    Some(p) if !p.finished.load(Ordering::Relaxed) => {
+                        bar(ui, p.fraction(), 260.0, p.label());
+                    }
+                    _ => {
+                        match &babel_ver {
+                            Some(v) => ui.label(format!("✔ installed (BabelDOC {v})")),
+                            None => ui.colored_label(Color32::LIGHT_RED, "not installed"),
+                        };
+                        if let Some(e) = self.babel_dl.as_ref().and_then(|p| p.error()) {
+                            err_label(ui, e);
+                        }
+                        let txt = if babel_ver.is_some() { "Reinstall" } else { "⬇ Install BabelDOC" };
+                        if ui.small_button(txt).clicked() {
+                            self.start_babel_install();
+                        }
+                    }
+                }
+            });
             section(ui, "Log");
             ui.label(RichText::new(format!("Errors are written to {}", crate::applog::path().display())).weak().small());
             if ui.button("Open log file").clicked() {
@@ -2506,8 +2624,9 @@ impl eframe::App for TxyneApp {
                 .collect()
         });
         if !dropped.is_empty() {
-            self.start_documents(&ctx, dropped);
+            self.offer_or_start(&ctx, dropped);
         }
+        self.ui_babel_offer(&ctx);
         // While a file is held over the window, show where it goes.
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             let rect = ctx.content_rect();
@@ -2713,6 +2832,22 @@ impl KeepJob<'_> {
             .clone()
             .unwrap_or_else(|| lang::smart_target(&src, &cfg.primary_lang, &cfg.secondary_lang));
         let src_name = if src.is_empty() { "the source language".to_string() } else { lang::name(&src) };
+        // A PDF with a text layer goes through BabelDOC when it is installed: the layout is kept.
+        // Scans keep the vision-model path below, since BabelDOC needs a text layer.
+        if ext_of(self.source) == "pdf" && cfg.pdf_babeldoc && crate::babeldoc::ready() && crate::pdfkeep::has_text_layer(self.source) {
+            let lang_in = if src.is_empty() { cfg.source_lang.clone() } else { src.clone() };
+            let mut status = |text: &str| {
+                if let Ok(mut p) = phase.lock() {
+                    *p = text.to_string();
+                }
+                ctx.request_repaint();
+            };
+            let cancel = AtomicBool::new(false);
+            crate::babeldoc::translate(self.source, self.dst, &lang_in, &tgt, &base, &key, &model, &cancel, &mut status)
+                .map_err(|e| format!("{e:#}"))?;
+            self.engine.touch();
+            return Ok(());
+        }
         let system = format!(
             "{}\n\n{}",
             cfg.system_prompt.replace("{source}", &src_name).replace("{target}", &lang::name(&tgt)),

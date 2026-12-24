@@ -3,6 +3,7 @@
 
 mod app;
 mod applog;
+mod babeldoc;
 mod brand;
 mod canary;
 mod config;
