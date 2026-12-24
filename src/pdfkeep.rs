@@ -1,27 +1,35 @@
-//! Translates a PDF that has a text layer and keeps its layout: pictures, vector graphics and
-//! page size stay as they are. Each text block (from harumi's chunking) gets a white box over
-//! it, and its translation is set into the same rectangle, shrunk when the translation is longer.
-//! The original text stays under the white box (hidden, but still in the file).
+//! Translates a PDF that has a text layer and keeps its layout. Each line of text is replaced at
+//! its own place: the original glyphs are blanked and the translation is written there, shrunk
+//! to the line's width when it is longer. Pictures, vector graphics, tables and page size stay as
+//! they are.
 //!
-//! Scanned pages (no text layer) are not handled here; they go through the OCR path.
+//! Lines are found from harumi's text runs: runs on the same baseline make a line, and a wide gap
+//! splits a row into cells, so table cells and columns are translated separately.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
-use harumi::{BoxFitOptions, Document, TextChunk};
+use harumi::{BatchEntry, Color, Document, FragmentReplaceOpts, TextFragment};
 
 use crate::keepfmt::translate_segments;
 
-/// Text colour for the translation.
-const INK: [f32; 3] = [0.0, 0.0, 0.0];
-/// Colour of the box that hides the original text.
-const WHITE: [f32; 3] = [1.0, 1.0, 1.0];
-
-/// Summary of a PDF run, shown to the user when the file was written.
+/// Summary of a PDF run.
 pub struct PdfReport {
     pub pages: u32,
-    pub blocks: usize,
+    /// Lines that were translated.
+    pub lines: usize,
+}
+
+/// One line (or table cell) of text on a page.
+struct Line {
+    page: u32,
+    frags: Vec<TextFragment>,
+    text: String,
+    x0: f32,
+    x1: f32,
+    /// Colour of the original text, kept for the translation.
+    color: [f32; 3],
 }
 
 /// Translates `src` into `dst`. `ask` sends one numbered batch to the model (see `keepfmt`).
@@ -37,45 +45,177 @@ pub fn translate_pdf(
     let font_bytes = system_font().context("No TrueType font found (Arial or DejaVu Sans) for the translation")?;
     let font = doc.embed_font(&font_bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    // 1) Text blocks of every page. The number of a block is its index in `blocks`.
-    let mut blocks: Vec<(u32, TextChunk)> = Vec::new();
+    // 1) Lines of every page. Lines without letters (numbers, dots, bullets) stay as they are.
+    let mut lines: Vec<Line> = Vec::new();
     for p in 1..=pages {
-        let chunks = doc.extract_text_chunks(p).unwrap_or_default();
-        for c in chunks {
-            if !c.text.trim().is_empty() {
-                blocks.push((p, c));
+        let runs = doc.extract_text_runs(p).map_err(|e| anyhow::anyhow!("{e}"))?;
+        for frags in split_lines(runs) {
+            let text = join_text(&frags);
+            if text.chars().filter(|c| c.is_alphabetic()).count() < 2 {
+                continue;
             }
+            let x0 = frags.iter().map(|f| f.x).fold(f32::MAX, f32::min);
+            let x1 = frags.iter().map(|f| f.x + f.width).fold(f32::MIN, f32::max);
+            let color = frags[0].color;
+            lines.push(Line { page: p, frags, text, x0, x1, color });
         }
     }
-    if blocks.is_empty() {
+    if lines.is_empty() {
         bail!("This PDF has no text layer (it is a scan or pictures only). Scanned pages need OCR.");
     }
 
-    // 2) Translate all blocks in batches.
-    let segs: Vec<(usize, String)> = blocks.iter().enumerate().map(|(i, (_, c))| (i, c.text.trim().to_string())).collect();
+    // 2) Translate all lines in batches.
+    let segs: Vec<(usize, String)> = lines.iter().enumerate().map(|(i, l)| (i, l.text.clone())).collect();
     let tr = translate_segments(&segs, ask, progress, cancel)?;
 
-    // 3) On each page: a white box over every translated block, then the translation in it.
-    // The original text stays under the box, so pictures and drawings are never touched.
-    for (i, (p, c)) in blocks.iter().enumerate() {
+    // 3) Per page: each translated line is replaced at its place, same font size unless it must shrink.
+    for p in 1..=pages {
         if cancel.load(Ordering::Relaxed) {
             bail!("cancelled");
         }
-        let Some(text) = tr.get(&i) else { continue };
-        let rect = padded(c.bbox);
-        let fit = doc
-            .fit_text_to_box(text, font, rect, c.avg_font_size.max(6.0), BoxFitOptions::default())
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let mut page = doc.page(*p)?;
-        page.add_rect(rect, WHITE, 1.0).map_err(|e| anyhow::anyhow!("{e}"))?;
-        page.add_text_box(text, font, rect, fit.font_size, INK, fit.font_size * 1.2)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut work: Vec<(&[TextFragment], &str, FragmentReplaceOpts)> = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            if l.page != p {
+                continue;
+            }
+            let Some(text) = tr.get(&i) else { continue };
+            let mut opts = FragmentReplaceOpts::default();
+            opts.max_width = Some((l.x1 - l.x0) * 1.02 + 1.0);
+            opts.shrink_to_fit = true;
+            opts.min_font_size = 6.0;
+            opts.color = Some(Color::Rgb(l.color));
+            work.push((&l.frags, text.as_str(), opts));
+        }
+        if work.is_empty() {
+            continue;
+        }
+        let entries: Vec<BatchEntry> = work
+            .iter()
+            .map(|(frags, text, opts)| BatchEntry { fragments: frags, new_text: text, opts: opts.clone() })
+            .collect();
+        doc.page(p)?
+            .replace_text_fragments_batch_opts(&entries, font)
+            .map_err(|e| anyhow::anyhow!("page {p}: {e}"))?;
     }
 
     let mut bytes = doc.save_to_bytes().map_err(|e| anyhow::anyhow!("{e}"))?;
     bytes = repair_ext_gstate(bytes)?;
     std::fs::write(dst, bytes).with_context(|| format!("Cannot write {}", dst.display()))?;
-    Ok(PdfReport { pages, blocks: tr.len() })
+    Ok(PdfReport { pages, lines: tr.len() })
+}
+
+/// Groups the runs of one page into lines. Runs on the same baseline form a row; a row is cut
+/// into cells where the horizontal gap is wide.
+fn split_lines(mut runs: Vec<TextFragment>) -> Vec<Vec<TextFragment>> {
+    runs.retain(|f| !f.text.trim().is_empty());
+    runs.sort_by(|a, b| b.y.partial_cmp(&a.y).unwrap_or(std::cmp::Ordering::Equal));
+    // Rows: runs whose baseline is within half a font size of the row's first run.
+    let mut rows: Vec<Vec<TextFragment>> = Vec::new();
+    for f in runs {
+        let fits = rows.last().and_then(|r| r.first()).is_some_and(|first| (first.y - f.y).abs() <= first.font_size.max(1.0) * 0.5);
+        match rows.last_mut() {
+            Some(row) if fits => row.push(f),
+            _ => rows.push(vec![f]),
+        }
+    }
+    let mut out: Vec<Vec<TextFragment>> = Vec::new();
+    for mut row in rows {
+        row.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+        let mut cur: Vec<TextFragment> = Vec::new();
+        for f in row {
+            let split = cur.last().is_some_and(|last: &TextFragment| {
+                let end = last.x + last.width;
+                f.x - end > last.font_size.max(1.0) * 2.0
+            });
+            if split {
+                out.push(std::mem::take(&mut cur));
+            }
+            cur.push(f);
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+    }
+    out
+}
+
+/// Text of a line: runs that touch are joined directly, runs with a gap get a space.
+fn join_text(frags: &[TextFragment]) -> String {
+    let mut out = String::new();
+    let mut prev: Option<&TextFragment> = None;
+    for f in frags {
+        if let Some(p) = prev {
+            let gap = f.x - (p.x + p.width);
+            if gap > p.font_size.max(1.0) * 0.15 && !out.ends_with(' ') {
+                out.push(' ');
+            }
+        }
+        out.push_str(&f.text);
+        prev = Some(f);
+    }
+    out.trim().to_string()
+}
+
+/// A TrueType font with Czech letters: Arial on Windows, DejaVu Sans on Linux.
+fn system_font() -> Option<Vec<u8>> {
+    [
+        r"C:\Windows\Fonts\arial.ttf",
+        "/Library/Fonts/Arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    ]
+    .iter()
+    .find_map(|p| std::fs::read(p).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Stands in for the model: every numbered segment becomes the same Czech sentence.
+    fn fake(user: &str) -> Result<String> {
+        Ok(user
+            .lines()
+            .filter_map(|l| l.strip_prefix('[').and_then(|r| r.split_once(']')))
+            .map(|(k, _)| format!("[{k}] Ahoj světe"))
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    /// Runs on a real file given in TXYNE_TEST_PDF (output to TXYNE_TEST_OUT). The model is replaced
+    /// by a stand-in that keeps the length of each text, so the layout effect can be checked.
+    #[test]
+    #[ignore = "set TXYNE_TEST_PDF and TXYNE_TEST_OUT"]
+    fn live_example() {
+        let (Ok(src), Ok(out)) = (std::env::var("TXYNE_TEST_PDF"), std::env::var("TXYNE_TEST_OUT")) else { return };
+        let mut ask = |u: &str| {
+            Ok(u.lines()
+                .filter_map(|l| l.strip_prefix('[').and_then(|r| r.split_once("] ")))
+                .map(|(k, t)| format!("[{k}] {}", t.to_uppercase()))
+                .collect::<Vec<_>>()
+                .join("\n"))
+        };
+        let mut progress = |_: usize, _: usize| {};
+        let cancel = AtomicBool::new(false);
+        let report = translate_pdf(Path::new(&src), Path::new(&out), &mut ask, &mut progress, &cancel).unwrap();
+        println!("pages {} lines {}", report.pages, report.lines);
+    }
+
+    #[test]
+    fn pdf_text_is_replaced_by_translation() {
+        let src = crate::export::write_preview("pdf", "pdfkeep-test", "Hello world\nSecond line of text").unwrap();
+        let dst = src.with_file_name("pdfkeep-test-out.pdf");
+        let mut ask = |u: &str| fake(u);
+        let mut progress = |_: usize, _: usize| {};
+        let cancel = AtomicBool::new(false);
+        let report = translate_pdf(&src, &dst, &mut ask, &mut progress, &cancel).unwrap();
+        assert!(report.lines >= 1);
+        let out = Document::from_file(&dst).unwrap();
+        let text = out.extract_text(1).unwrap();
+        assert!(text.contains("Ahoj"), "{text}");
+        assert!(!text.contains("Hello"), "{text}");
+        assert_eq!(out.page_count(), 1);
+    }
 }
 
 /// harumi writes `/GSn gs` for its rectangles and text but leaves the `/ExtGState` resource out
@@ -134,56 +274,9 @@ fn gs_names(content: &[u8]) -> Vec<String> {
     out
 }
 
-/// Grows a block's box by a point on each side so the original glyphs are fully covered.
-fn padded(b: [f32; 4]) -> [f32; 4] {
-    [b[0] - 1.0, b[1] - 1.0, b[2] + 2.0, b[3] + 2.0]
+/// True when the fragment's anchor point lies inside the block's box (with a small margin).
+fn inside(f: &TextFragment, b: [f32; 4]) -> bool {
+    const M: f32 = 2.0;
+    f.x >= b[0] - M && f.x <= b[0] + b[2] + M && f.y >= b[1] - M && f.y <= b[1] + b[3] + M
 }
 
-/// A TrueType font with Czech letters: Arial on Windows, DejaVu Sans on Linux.
-fn system_font() -> Option<Vec<u8>> {
-    [
-        r"C:\Windows\Fonts\arial.ttf",
-        "/Library/Fonts/Arial.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-    ]
-    .iter()
-    .find_map(|p| std::fs::read(p).ok())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Stands in for the model: every numbered segment becomes the same Czech sentence.
-    fn fake(user: &str) -> Result<String> {
-        Ok(user
-            .lines()
-            .filter_map(|l| l.strip_prefix('[').and_then(|r| r.split_once(']')))
-            .map(|(k, _)| format!("[{k}] Ahoj světe"))
-            .collect::<Vec<_>>()
-            .join("\n"))
-    }
-
-    #[test]
-    fn pdf_text_is_replaced_by_translation() {
-        let src = crate::export::write_preview("pdf", "pdfkeep-test", "Hello world\nSecond line of text").unwrap();
-        let dst = src.with_file_name("pdfkeep-test-out.pdf");
-        let mut ask = |u: &str| fake(u);
-        let mut progress = |_: usize, _: usize| {};
-        let cancel = AtomicBool::new(false);
-        let report = translate_pdf(&src, &dst, &mut ask, &mut progress, &cancel).unwrap();
-        assert!(report.blocks >= 1);
-        let out = Document::from_file(&dst).unwrap();
-        let text = out.extract_text(1).unwrap();
-        // The translation is drawn over the original, which stays under the white box.
-        assert!(text.contains("Ahoj"), "{text}");
-        assert_eq!(out.page_count(), 1);
-        assert_eq!(out.page_count(), 1);
-    }
-
-    #[test]
-    fn padding_grows_box_on_every_side() {
-        assert_eq!(padded([10.0, 20.0, 100.0, 12.0]), [9.0, 19.0, 102.0, 14.0]);
-    }
-}
