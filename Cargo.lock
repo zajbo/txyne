@@ -2046,6 +2046,7 @@ dependencies = [
  "getrandom 0.4.4",
  "lopdf 0.48.0",
  "miniz_oxide 0.9.1",
+ "png 0.17.16",
  "skrifa",
 ]
 

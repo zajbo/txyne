@@ -104,6 +104,16 @@ pub fn translate_pdf(
     Ok(PdfReport { pages, lines: tr.len() })
 }
 
+/// True when the PDF has letters in its text layer. Scanned PDFs have none.
+pub fn has_text_layer(path: &Path) -> bool {
+    let Ok(doc) = Document::from_file(path) else { return false };
+    (1..=doc.page_count()).any(|p| {
+        doc.extract_text_runs(p)
+            .map(|runs| runs.iter().any(|f| f.text.chars().any(|c| c.is_alphabetic())))
+            .unwrap_or(false)
+    })
+}
+
 /// Groups the runs of one page into lines. Runs on the same baseline form a row; a row is cut
 /// into cells where the horizontal gap is wide.
 fn split_lines(mut runs: Vec<TextFragment>) -> Vec<Vec<TextFragment>> {
@@ -157,7 +167,7 @@ fn join_text(frags: &[TextFragment]) -> String {
 }
 
 /// A TrueType font with Czech letters: Arial on Windows, DejaVu Sans on Linux.
-fn system_font() -> Option<Vec<u8>> {
+pub(crate) fn system_font() -> Option<Vec<u8>> {
     [
         r"C:\Windows\Fonts\arial.ttf",
         "/Library/Fonts/Arial.ttf",
@@ -221,7 +231,7 @@ mod tests {
 /// harumi writes `/GSn gs` for its rectangles and text but leaves the `/ExtGState` resource out
 /// (seen in 1.32.1). This adds an entry with full opacity for every name the page uses, so
 /// viewers do not report a missing resource. Pages without their own resources are left as they are.
-fn repair_ext_gstate(bytes: Vec<u8>) -> Result<Vec<u8>> {
+pub(crate) fn repair_ext_gstate(bytes: Vec<u8>) -> Result<Vec<u8>> {
     use harumi::lopdf::{Dictionary, Document as Pdf, Object};
     let mut pdf = Pdf::load_mem(&bytes).context("Cannot re-read the translated PDF")?;
     let pages: Vec<(u32, (u32, u16))> = pdf.get_pages().into_iter().collect();

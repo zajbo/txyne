@@ -10,6 +10,7 @@ mod docs;
 mod export;
 mod keepfmt;
 mod pdfkeep;
+mod scanpdf;
 mod download;
 mod engine;
 mod hw;

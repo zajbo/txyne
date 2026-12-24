@@ -2727,7 +2727,23 @@ impl KeepJob<'_> {
             ctx.request_repaint();
         };
         let cancel = AtomicBool::new(false);
-        keepfmt::translate_file(self.source, self.dst, &mut ask, &mut progress, &cancel).map_err(|e| format!("{e:#}"))?;
+        let scanned = ext_of(self.source) == "pdf" && !crate::pdfkeep::has_text_layer(self.source);
+        if scanned {
+            // A scan has no text: the vision model reads each page first (same prompt as OCR).
+            let (vbase, vkey, vmodel) = ocr_endpoint(cfg, self.engine)?;
+            let base_prompt = if cfg.image_prompt.trim().is_empty() {
+                crate::config::DEFAULT_IMAGE_PROMPT.to_string()
+            } else {
+                cfg.image_prompt.clone()
+            };
+            let prompt = format!("{base_prompt} Keep tables as Markdown tables, with their rows and columns.");
+            let timeout = std::time::Duration::from_secs(u64::from(cfg.image_timeout_s.max(30)));
+            let mut transcribe = |bytes: &[u8], mime: &str| llm::read_image(&vbase, &vkey, &vmodel, &prompt, bytes, mime, timeout);
+            crate::scanpdf::translate_scan(self.source, self.dst, &mut transcribe, &mut ask, &mut progress, &cancel)
+                .map_err(|e| format!("{e:#}"))?;
+        } else {
+            keepfmt::translate_file(self.source, self.dst, &mut ask, &mut progress, &cancel).map_err(|e| format!("{e:#}"))?;
+        }
         self.engine.touch();
         Ok(())
     }
