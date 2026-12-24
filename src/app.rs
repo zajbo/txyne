@@ -521,7 +521,11 @@ impl TxyneApp {
         if let Some(dir) = source.parent().filter(|d| d.is_dir()) {
             dialog = dialog.set_directory(dir);
         }
-        let Some(dst) = dialog.save_file() else { return };
+        let Some(dst) = dialog.save_file() else {
+            log::info!("Save with format: no file chosen");
+            return;
+        };
+        log::info!("Save with format: {} -> {}", source.display(), dst.display());
 
         self.error = None;
         self.keep_status = None;
@@ -914,6 +918,7 @@ impl TxyneApp {
             self.keep_rx = None;
             match result {
                 Ok(name) => {
+                    log::info!("Save with format: saved {name}");
                     self.keep_status = Some(name);
                     self.error = None;
                     if let Some((src, dst)) = self.keep_pdf_pending.take() {
@@ -922,6 +927,7 @@ impl TxyneApp {
                     }
                 }
                 Err(e) => {
+                    log::error!("Save with format failed: {e}");
                     self.keep_pdf_pending = None;
                     self.keep_status = None;
                     self.error = Some(e);
@@ -2924,6 +2930,7 @@ impl KeepJob<'_> {
         // A PDF with a text layer goes through BabelDOC when it is installed: the layout is kept.
         // Scans keep the vision-model path below, since BabelDOC needs a text layer.
         if ext_of(self.source) == "pdf" && cfg.pdf_babeldoc && crate::babeldoc::ready() && crate::pdfkeep::has_text_layer(self.source) {
+            log::info!("Save with format: PDF through BabelDOC ({src} -> {tgt}, endpoint {base}, model {model})");
             let lang_in = if src.is_empty() { cfg.source_lang.clone() } else { src.clone() };
             let mut status = |text: &str| {
                 if let Ok(mut p) = phase.lock() {
