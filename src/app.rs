@@ -108,7 +108,9 @@ pub struct TxyneApp {
     /// Source file that `pdf_out` belongs to.
     pdf_out_src: Option<std::path::PathBuf>,
     /// (source, target) of a PDF "Save with format" that is running.
-    keep_pdf_pending: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    keep_pending: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    /// The file that Translate made: (source, translated file in a temp folder). Save copies it.
+    kept_out: Option<(std::path::PathBuf, std::path::PathBuf)>,
     /// Progress text of that job, written by its worker thread.
     keep_phase: Arc<Mutex<String>>,
     /// Name of the file the last "Save with format" wrote.
@@ -267,7 +269,8 @@ impl TxyneApp {
             pdf_src: None,
             pdf_out: None,
             pdf_out_src: None,
-            keep_pdf_pending: None,
+            keep_pending: None,
+            kept_out: None,
             keep_phase: Arc::new(Mutex::new(String::new())),
             keep_status: None,
             last_source: None,
@@ -498,38 +501,6 @@ impl TxyneApp {
     }
 
     /// Asks for a file name, then translates the document again in its own format and writes it there.
-    fn start_keep_format(&mut self, ctx: &egui::Context) {
-        let Some(doc) = self.queue.first() else { return };
-        let source = doc.source.clone();
-        let sample = doc.text.clone();
-        let ext = ext_of(&source);
-        let stem = source
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "translation".into());
-        let fixed_src = (!self.cfg.auto_detect).then(|| self.cfg.source_lang.clone());
-        let fixed_tgt = (self.tgt_choice != "auto").then(|| self.tgt_choice.clone());
-        let tgt_hint = fixed_tgt.clone().unwrap_or_else(|| self.target_code());
-        let name = if tgt_hint.is_empty() {
-            format!("{stem}.translated.{ext}")
-        } else {
-            format!("{stem}.translated_{}.{ext}", tgt_hint.to_uppercase())
-        };
-        let mut dialog = rfd::FileDialog::new()
-            .set_file_name(name)
-            .add_filter(ext.to_uppercase(), std::slice::from_ref(&ext));
-        if let Some(dir) = source.parent().filter(|d| d.is_dir()) {
-            dialog = dialog.set_directory(dir);
-        }
-        let Some(dst) = dialog.save_file() else {
-            log::info!("Save with format: no file chosen");
-            return;
-        };
-        log::info!("Save with format: {} -> {}", source.display(), dst.display());
-        let hint = self.detected.as_ref().map(|d| d.code.to_string()).unwrap_or_default();
-        self.spawn_keep_job(ctx, source, dst, sample, fixed_src, fixed_tgt, hint);
-    }
-
     /// Runs one KeepJob on a worker thread; the result comes back through `keep_rx`.
     #[allow(clippy::too_many_arguments)]
     fn spawn_keep_job(
@@ -547,9 +518,7 @@ impl TxyneApp {
         if let Ok(mut p) = self.keep_phase.lock() {
             *p = "Starting…".into();
         }
-        if ext_of(&source) == "pdf" {
-            self.keep_pdf_pending = Some((source.clone(), dst.clone()));
-        }
+        self.keep_pending = Some((source.clone(), dst.clone()));
         let (tx, rx) = channel();
         self.keep_rx = Some(rx);
         let cfg = self.cfg.clone();
@@ -583,17 +552,29 @@ impl TxyneApp {
             && crate::pdfkeep::has_text_layer(&self.queue[0].source)
     }
 
-    /// Translate button: a PDF with layout goes through BabelDOC; anything else is translated as text.
+    /// A single document that Translate turns into a file in its own format; Save then copies that file.
+    fn file_translation_candidate(&self) -> bool {
+        if self.queue.len() != 1 {
+            return false;
+        }
+        let p = &self.queue[0].source;
+        if is_pdf(p) {
+            return self.pdf_for_layout();
+        }
+        keepfmt::supported(&ext_of(p))
+    }
+
+    /// Translate button: a file in a format that keeps its layout is translated as that file; anything else as text.
     fn translate_clicked(&mut self, ctx: &egui::Context) {
-        if self.pdf_for_layout() {
-            self.start_pdf_translation(ctx);
+        if self.file_translation_candidate() {
+            self.start_kept_translation(ctx);
         } else {
             self.start_translation();
         }
     }
 
-    /// Makes the translated PDF (into a temp folder) with BabelDOC. Save copies it afterwards.
-    fn start_pdf_translation(&mut self, ctx: &egui::Context) {
+    /// Translates the one document into a file of the same format, in a temp folder. Save copies it afterwards.
+    fn start_kept_translation(&mut self, ctx: &egui::Context) {
         if self.busy || self.keep_rx.is_some() {
             return;
         }
@@ -616,28 +597,30 @@ impl TxyneApp {
             self.error = Some("Cannot create a folder for the translated PDF".into());
             return;
         }
-        let dst = dir.join(format!("{stem}.translated_{}.pdf", tgt.to_uppercase()));
+        let ext = ext_of(&source);
+        let dst = dir.join(format!("{stem}.translated_{}.{ext}", tgt.to_uppercase()));
         self.pdf_out = None;
         self.pdf_out_src = None;
+        self.kept_out = None;
         let hint = self.detected.as_ref().map(|d| d.code.to_string()).unwrap_or_default();
         self.spawn_keep_job(ctx, source, dst, sample, fixed_src, fixed_tgt, hint);
     }
 
-    /// Save for a PDF: copies the translated PDF made by Translate to the chosen place.
-    fn save_pdf_output(&mut self) {
-        let Some(view) = self.pdf_out.as_ref() else { return };
-        let made = view.path.clone();
-        let name = made.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "translation.pdf".into());
+    /// Save: copies the translated file that Translate made to the chosen place, in its own format.
+    fn save_kept_output(&mut self) {
+        let Some((_, made)) = self.kept_out.clone() else { return };
+        let name = made.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "translation".into());
+        let ext = ext_of(&made);
         let mut dialog = rfd::FileDialog::new()
             .set_file_name(name)
-            .add_filter("PDF", &["pdf"]);
+            .add_filter(ext.to_uppercase(), std::slice::from_ref(&ext));
         if let Some(dir) = self.queue.first().and_then(|d| d.source.parent()).filter(|d| d.is_dir()) {
             dialog = dialog.set_directory(dir);
         }
         let Some(dst) = dialog.save_file() else { return };
         match std::fs::copy(&made, &dst) {
             Ok(_) => {
-                log::info!("Save: translated PDF saved to {}", dst.display());
+                log::info!("Save: translated file saved to {}", dst.display());
                 self.keep_status = Some(format!("Saved {}", file_name(&dst)));
                 self.error = None;
             }
@@ -1008,17 +991,19 @@ impl TxyneApp {
             match result {
                 Ok(name) => {
                     log::info!("Translation file written: {name}");
-                    let pdf_done = self.keep_pdf_pending.is_some();
-                    self.keep_status = Some(if pdf_done { format!("Translated {name}") } else { format!("Saved {name}") });
+                    self.keep_status = Some(format!("Translated {name}"));
                     self.error = None;
-                    if let Some((src, dst)) = self.keep_pdf_pending.take() {
-                        self.pdf_out = Some(crate::pdfview::start(&dst, &self.ctx));
-                        self.pdf_out_src = Some(src);
+                    if let Some((src, dst)) = self.keep_pending.take() {
+                        if is_pdf(&dst) {
+                            self.pdf_out = Some(crate::pdfview::start(&dst, &self.ctx));
+                            self.pdf_out_src = Some(src.clone());
+                        }
+                        self.kept_out = Some((src, dst));
                     }
                 }
                 Err(e) => {
                     log::error!("Save with format failed: {e}");
-                    self.keep_pdf_pending = None;
+                    self.keep_pending = None;
                     self.keep_status = None;
                     self.error = Some(e);
                 }
@@ -1286,29 +1271,17 @@ impl TxyneApp {
                         if self.queue.len() <= 1 && ui.add_enabled(!self.output.is_empty(), egui::Button::new("Save as text")).clicked() {
                             self.save_current_translation();
                         }
-                        // A PDF with layout: Save offers the translated PDF that Translate made, in its own format.
-                        if self.pdf_for_layout() {
-                            let ready = self.pdf_out.is_some() && self.keep_rx.is_none();
+                        // A file in a format that keeps its layout: Save offers the file that Translate made, in its own format.
+                        if self.queue.len() == 1 && keepfmt::supported(&ext_of(&self.queue[0].source)) {
+                            let src = self.queue[0].source.clone();
+                            let ready = self.keep_rx.is_none() && self.kept_out.as_ref().is_some_and(|(s, _)| *s == src);
                             let hover = if ready {
-                                "Saves the translated PDF with its layout"
+                                "Saves the translated file in its original format"
                             } else {
-                                "Translate the PDF first, then Save offers the translated PDF"
+                                "Translate the file first, then Save offers the translated file in its original format"
                             };
                             if ui.add_enabled(ready, egui::Button::new("Save")).on_hover_text(hover).clicked() {
-                                self.save_pdf_output();
-                            }
-                        }
-                        // One document in a format that can keep its layout (not a PDF with layout): translate the whole file again, in that format.
-                        if let Some(doc) = self.queue.first().filter(|_| self.queue.len() == 1 && !self.pdf_for_layout()) {
-                            if keepfmt::supported(&ext_of(&doc.source)) {
-                                let ready = matches!(doc.status, DocStatus::Ready | DocStatus::Done | DocStatus::TranslateFailed(_));
-                                let enabled = ready && !self.busy && self.keep_rx.is_none();
-                                let resp = ui
-                                    .add_enabled(enabled, egui::Button::new("Save with format"))
-                                    .on_hover_text("Translates the whole file again and keeps its layout, styles, tables and pictures. Works for DOCX, ODT, EPUB, HTML, SRT and VTT.");
-                                if resp.clicked() {
-                                    self.start_keep_format(ui.ctx());
-                                }
+                                self.save_kept_output();
                             }
                         }
                     });
@@ -1344,6 +1317,10 @@ impl TxyneApp {
             }
             Some(_) => {}
             None => self.pdf_src = None,
+        }
+        let shown_src = shown.and_then(|i| self.queue.get(i)).map(|d| d.source.clone());
+        if self.kept_out.as_ref().is_some_and(|(s, _)| Some(s) != shown_src.as_ref()) {
+            self.kept_out = None;
         }
         let cur = self.pdf_src.as_ref().map(|v| v.path.clone());
         if self.pdf_out_src != cur {
