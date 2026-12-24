@@ -1222,13 +1222,16 @@ impl TxyneApp {
         }
     }
 
-    /// Keeps the PDF page views in step with the queue: the single dropped PDF on the left,
+    /// Keeps the PDF page views in step with the shown document: its pages on the left,
     /// its translated file (after "Save with format") on the right.
     fn update_pdf_views(&mut self, ctx: &egui::Context) {
-        let wanted = self
-            .queue
-            .first()
-            .filter(|_| self.queue.len() == 1)
+        // The document shown in the panes decides: the selected one, or the only one in the list.
+        let shown = self
+            .selected
+            .filter(|&i| i < self.queue.len())
+            .or_else(|| (self.queue.len() == 1).then_some(0));
+        let wanted = shown
+            .and_then(|i| self.queue.get(i))
             .map(|d| d.source.clone())
             .filter(|p| is_pdf(p))
             .filter(|_| crate::babeldoc::ready());
