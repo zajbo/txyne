@@ -97,8 +97,8 @@ pub struct TxyneApp {
     doc_tx: Sender<DocRead>,
     doc_rx: Receiver<DocRead>,
     /// Result of a picture translation (the saved file, or the error).
-    pic_tx: Sender<Result<std::path::PathBuf, String>>,
-    pic_rx: Receiver<Result<std::path::PathBuf, String>>,
+    pic_tx: Sender<(u64, Result<std::path::PathBuf, String>)>,
+    pic_rx: Receiver<(u64, Result<std::path::PathBuf, String>)>,
     picture_note: Option<String>,
     /// File name of the document currently shown in the input field.
     doc_name: Option<String>,
@@ -345,8 +345,23 @@ impl TxyneApp {
         self.tab = Tab::Translate;
         self.error = None;
         if self.cfg.keep_picture && paths.len() == 1 && crate::docs::is_image(&paths[0]) {
-            self.picture_note = Some("Translating the text in the picture…".into());
-            self.spawn_picture(ctx, paths[0].clone());
+            let path = paths[0].clone();
+            let id = self.next_doc_id;
+            self.next_doc_id += 1;
+            self.last_source = Some(path.clone());
+            self.pending_select = None;
+            self.queue.push(QueuedDoc {
+                id,
+                source: path.clone(),
+                name: file_name(&path),
+                status: DocStatus::Translating,
+                text: String::new(),
+                output: String::new(),
+                target: String::new(),
+                saved: None,
+            });
+            self.picture_note = None;
+            self.spawn_picture(ctx, id, path);
             return;
         }
         // Every dropped file goes into the list. A single file is also shown in the input pane once read.
@@ -366,12 +381,13 @@ impl TxyneApp {
                 text: String::new(),
                 output: String::new(),
                 target: String::new(),
+                saved: None,
             });
             self.spawn_read(ctx, id, path);
         }
     }
 
-    fn spawn_picture(&self, ctx: &egui::Context, path: std::path::PathBuf) {
+    fn spawn_picture(&self, ctx: &egui::Context, id: u64, path: std::path::PathBuf) {
         let tx = self.pic_tx.clone();
         let ctx = ctx.clone();
         let cfg = self.cfg.clone();
@@ -390,7 +406,7 @@ impl TxyneApp {
             if let Err(e) = &result {
                 log::error!("picture: failed: {e}");
             }
-            let _ = tx.send(result);
+            let _ = tx.send((id, result));
             ctx.request_repaint();
         });
     }
@@ -770,11 +786,16 @@ impl TxyneApp {
     }
 
     fn poll_misc(&mut self) {
-        while let Ok(res) = self.pic_rx.try_recv() {
-            self.picture_note = Some(match res {
-                Ok(p) => format!("Translated picture saved: {}", p.display()),
-                Err(e) => format!("Could not translate the picture: {e}"),
-            });
+        while let Ok((id, res)) = self.pic_rx.try_recv() {
+            if let Some(d) = self.queue.iter_mut().find(|d| d.id == id) {
+                match res {
+                    Ok(p) => {
+                        d.saved = Some(p);
+                        d.status = DocStatus::Done;
+                    }
+                    Err(e) => d.status = DocStatus::ReadFailed(e),
+                }
+            }
         }
         while let Ok(msg) = self.doc_rx.try_recv() {
             let id = msg.id;
@@ -1177,7 +1198,13 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                             if ui.add_enabled(!self.busy, egui::Button::new("Remove").small()).on_hover_text("Remove from list").clicked() {
                                 action = Some((i, QueueAction::Remove));
                             }
-                            if d.status == DocStatus::Done {
+                            if let Some(p) = d.saved.clone() {
+                                if ui.small_button("Show file").clicked() {
+                                    if let Err(e) = crate::docs::open_file(&p) {
+                                        log::error!("show file {}: {e}", p.display());
+                                    }
+                                }
+                            } else if d.status == DocStatus::Done {
                                 if ui.small_button("Save translation").clicked() {
                                     action = Some((i, QueueAction::Save));
                                 }
@@ -2758,6 +2785,8 @@ struct QueuedDoc {
     output: String,
     /// Language code the result was translated into (for the file name).
     target: String,
+    /// Translated copy of a picture (keep-picture mode); the picture has no text result.
+    saved: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -2777,7 +2806,7 @@ impl QueuedDoc {
     }
     /// Can be translated with its own button right now.
     fn can_translate(&self) -> bool {
-        matches!(self.status, DocStatus::Ready | DocStatus::TranslateFailed(_) | DocStatus::Done)
+        self.saved.is_none() && matches!(self.status, DocStatus::Ready | DocStatus::TranslateFailed(_) | DocStatus::Done)
     }
 }
 
