@@ -10,6 +10,8 @@ name = "txyne"
 path = "src/main.rs"
 
 [dependencies]
+ab_glyph = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 anyhow = "1.0.105"
 arboard = "3.7.0"
 cpal = "0.18.2"

@@ -7,6 +7,7 @@ mod brand;
 mod canary;
 mod config;
 mod docs;
+mod imgtrans;
 mod export;
 mod download;
 mod engine;
