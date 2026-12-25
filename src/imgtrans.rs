@@ -60,7 +60,11 @@ pub fn parse_boxes(answer: &str, width: u32, height: u32) -> Vec<Line> {
 pub fn render(img: &RgbImage, items: &[(Line, String)]) -> RgbImage {
     let (w, h) = img.dimensions();
     let mut out = img.clone();
-    let items: Vec<&(Line, String)> = items.iter().filter(|(_, t)| !t.trim().is_empty()).collect();
+    // A line that stays the same (names, codes) keeps its original pixels.
+    let items: Vec<&(Line, String)> = items
+        .iter()
+        .filter(|(l, t)| !t.trim().is_empty() && !same_text(&l.text, t))
+        .collect();
     if items.is_empty() {
         return out;
     }
@@ -84,22 +88,18 @@ pub fn render(img: &RgbImage, items: &[(Line, String)]) -> RgbImage {
     let mask = dilate(&mask, w, h);
     inpaint(&mut out, &mask);
 
-    // 2) Write the translation. One size for all lines (from the median box height), so
-    // rows match; a line is made smaller only when it would not fit its box width.
-    let mut heights: Vec<f32> = items
-        .iter()
-        .map(|(l, _)| (l.bbox[3] - l.bbox[1]).max(1.0))
-        .collect();
-    heights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let base = (heights[heights.len() / 2] * 1.0).max(9.0);
+    // 2) Write the translation. Each line takes its size from its own box; the width it may
+    // use runs to the next line on the same row (or the picture edge), and only then is the
+    // text made smaller.
     for (idx, (line, text)) in items.iter().enumerate() {
         let [x0, y0, x1, y1] = clamp_box(line.bbox, w, h);
         let (ink, density) = styles[idx];
         let font = FontRef::try_from_slice(if density > BOLD_DENSITY { FONT_BOLD } else { FONT_REGULAR })
             .expect("bundled font is valid");
         let box_h = (y1 - y0).max(1) as f32;
-        let box_w = (x1 - x0).max(1) as f32;
-        let mut size = base;
+        let right = free_right(&items, idx, w, x1);
+        let box_w = (right.saturating_sub(x0)).max(x1 - x0).max(1) as f32;
+        let mut size = (box_h * 1.0).max(9.0);
         while size > 9.0 && text_width(&font, size, text) > box_w {
             size -= 0.5;
         }
@@ -147,6 +147,31 @@ pub fn parse_numbered(reply: &str, count: usize) -> Vec<String> {
         }
     }
     out
+}
+
+/// Right edge the translation of item `idx` may reach: the next line on the same row starts
+/// the limit, otherwise the picture edge.
+fn free_right(items: &[&(Line, String)], idx: usize, w: u32, x1: u32) -> u32 {
+    let me = items[idx].0.bbox;
+    let mut right = w.saturating_sub(4);
+    for (j, (other, _)) in items.iter().enumerate() {
+        if j == idx {
+            continue;
+        }
+        let o = other.bbox;
+        let overlap = me[3].min(o[3]) - me[1].max(o[1]);
+        let shorter = (me[3] - me[1]).min(o[3] - o[1]).max(1.0);
+        if overlap > shorter * 0.5 && o[0] >= x1 as f32 {
+            right = right.min((o[0] as u32).saturating_sub(6));
+        }
+    }
+    right.max(x1)
+}
+
+/// True when a translation is the same text as the original (ignoring case and spaces).
+fn same_text(a: &str, b: &str) -> bool {
+    let norm = |s: &str| s.chars().filter(|c| !c.is_whitespace()).flat_map(|c| c.to_lowercase()).collect::<String>();
+    norm(a) == norm(b)
 }
 
 /// Ink density above which a line is drawn in the bold face.

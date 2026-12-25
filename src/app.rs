@@ -1103,8 +1103,20 @@ impl TxyneApp {
                         if ui.add_enabled(!self.output.is_empty(), egui::Button::new("Preview")).clicked() {
                             self.show_preview = true;
                         }
-                        // Save beside Preview when only one document (or typed text) is translated.
-                        if self.queue.len() <= 1 && ui.add_enabled(!self.output.is_empty(), egui::Button::new("Save")).clicked() {
+                        // A translated picture is saved as PNG.
+                        let pic_sel = self
+                            .selected
+                            .and_then(|i| self.queue.get(i))
+                            .filter(|d| d.picture.is_some())
+                            .map(|d| (d.source.clone(), d.picture.clone().unwrap_or_default(), d.target.clone()));
+                        if let Some((src, png, tgt)) = pic_sel {
+                            if ui.button("Save").clicked() {
+                                if let Err(e) = save_picture(&src, &png, &tgt) {
+                                    self.error = Some(e);
+                                }
+                            }
+                        } else if self.queue.len() <= 1 && ui.add_enabled(!self.output.is_empty(), egui::Button::new("Save")).clicked() {
+                            // Save beside Preview when only one document (or typed text) is translated.
                             self.save_current_translation();
                         }
                     });

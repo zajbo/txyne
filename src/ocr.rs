@@ -64,6 +64,11 @@ pub fn read_lines(img: &RgbImage) -> anyhow::Result<Vec<Line>> {
     log::info!("OCR: {} text areas found", boxes.len());
     let mut lines = Vec::new();
     for b in boxes {
+        // A line touching the picture edge is cut off: it is left as it is.
+        if b[0] <= 1 || b[1] <= 1 || b[2] + 1 >= img.width() || b[3] + 1 >= img.height() {
+            log::info!("OCR: skipped a line cut by the picture edge at {b:?}");
+            continue;
+        }
         let crop = img.view(b[0], b[1], b[2] - b[0], b[3] - b[1]).to_image();
         let (text, conf) = recognise(m, &crop)?;
         let text = text.trim().to_string();
