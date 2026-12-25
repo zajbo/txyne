@@ -100,9 +100,8 @@ pub struct TxyneApp {
     pic_tx: Sender<(u64, Result<(Vec<u8>, String), String>)>,
     pic_rx: Receiver<(u64, Result<(Vec<u8>, String), String>)>,
     picture_note: Option<String>,
-    /// The picture on the left (as dropped) and its translation on the right.
-    pic_src_tex: Option<egui::TextureHandle>,
-    pic_out_tex: Option<egui::TextureHandle>,
+    /// Pictures of the keep-picture queue items: the picture as dropped and its translation.
+    pic_tex: std::collections::HashMap<u64, PicTex>,
     /// File name of the document currently shown in the input field.
     doc_name: Option<String>,
     /// Source of the last document read or shown. Save suggests its name, also after Clear or pasted text.
@@ -248,8 +247,7 @@ impl TxyneApp {
             pic_tx,
             pic_rx,
             picture_note: None,
-            pic_src_tex: None,
-            pic_out_tex: None,
+            pic_tex: std::collections::HashMap::new(),
             doc_name: None,
             last_source: None,
             engine: Engine::new(),
@@ -352,18 +350,16 @@ impl TxyneApp {
         if self.cfg.keep_picture && paths.len() == 1 && crate::docs::is_image(&paths[0]) {
             // The picture waits in the queue like other files; Translate makes the picture, Save writes it.
             let path = paths[0].clone();
-            self.pic_out_tex = None;
-            self.pic_src_tex = image::open(&path)
-                .ok()
-                .map(|im| im.to_rgb8())
-                .map(|rgb| {
-                    let ci = egui::ColorImage::from_rgb([rgb.width() as usize, rgb.height() as usize], rgb.as_raw());
-                    ctx.load_texture("picture-source", ci, egui::TextureOptions::LINEAR)
-                });
             let id = self.next_doc_id;
             self.next_doc_id += 1;
             self.last_source = Some(path.clone());
             self.pending_select = None;
+            if let Ok(im) = image::open(&path) {
+                let rgb = im.to_rgb8();
+                let ci = egui::ColorImage::from_rgb([rgb.width() as usize, rgb.height() as usize], rgb.as_raw());
+                let src = ctx.load_texture("picture-source", ci, egui::TextureOptions::LINEAR);
+                self.pic_tex.insert(id, PicTex { src, out: None });
+            }
             self.queue.push(QueuedDoc {
                 id,
                 source: path.clone(),
@@ -375,6 +371,7 @@ impl TxyneApp {
                 picture_mode: true,
                 picture: None,
             });
+            self.selected = Some(self.queue.len() - 1);
             return;
         }
         // Every dropped file goes into the list. A single file is also shown in the input pane once read.
@@ -569,6 +566,15 @@ impl TxyneApp {
         if !open {
             self.show_preview = false;
         }
+    }
+
+    /// Translates the keep-picture queue item `id` in the background; its result comes back in `poll_misc`.
+    fn translate_picture_item(&mut self, ctx: &egui::Context, id: u64) {
+        let Some(d) = self.queue.iter_mut().find(|d| d.id == id) else { return };
+        d.status = DocStatus::Translating;
+        d.picture = None;
+        let path = d.source.clone();
+        self.spawn_picture(ctx, id, path);
     }
 
     fn start_translation(&mut self) {
@@ -804,10 +810,10 @@ impl TxyneApp {
         while let Ok((id, res)) = self.pic_rx.try_recv() {
             match res {
                 Ok((png, tgt)) => {
-                    if let Ok(im) = image::load_from_memory(&png) {
+                    if let (Ok(im), Some(pt)) = (image::load_from_memory(&png), self.pic_tex.get_mut(&id)) {
                         let rgb = im.to_rgb8();
                         let ci = egui::ColorImage::from_rgb([rgb.width() as usize, rgb.height() as usize], rgb.as_raw());
-                        self.pic_out_tex = Some(ctx.load_texture("picture-result", ci, egui::TextureOptions::LINEAR));
+                        pt.out = Some(ctx.load_texture("picture-result", ci, egui::TextureOptions::LINEAR));
                     }
                     if let Some(d) = self.queue.iter_mut().find(|d| d.id == id) {
                         d.picture = Some(png);
@@ -907,23 +913,15 @@ impl TxyneApp {
 
     // ------------------------------------------------------------ UI: translate
 
-    /// Keep-picture mode: the dropped picture on the left, its translation on the right.
-    fn ui_picture_pair(&self, ui: &mut egui::Ui) {
-        let Some(src) = self.pic_src_tex.clone() else { return };
-        ui.columns(2, |cols| {
-            cols[0].label(RichText::new("Original").weak().small());
-            cols[0].add(egui::Image::new(&src).max_width(cols[0].available_width()));
-            cols[1].label(RichText::new("Translated (press Translate)").weak().small());
-            if let Some(out) = &self.pic_out_tex {
-                cols[1].add(egui::Image::new(out).max_width(cols[1].available_width()));
-            }
-        });
-        ui.separator();
+    /// The picture of the selected queue item, if it is a keep-picture item with a texture.
+    fn selected_pic(&self) -> Option<PicTex> {
+        let d = self.queue.get(self.selected?)?;
+        self.pic_tex.get(&d.id).cloned()
     }
 
     fn ui_translate(&mut self, ui: &mut egui::Ui) {
         self.update_detection();
-        self.ui_picture_pair(ui);
+        let pic = self.selected_pic();
         // Language bar
         ui.horizontal(|ui| {
             // Source language: model auto-detection, or a manual list.
@@ -978,11 +976,21 @@ impl TxyneApp {
                 } else {
                     let b = egui::Button::new(RichText::new("Translate").strong())
                         .fill(accent());
-                    if ui.add_enabled(!self.input.trim().is_empty(), b)
+                    // A selected picture is translated as a picture; otherwise the input text is.
+                    let pic_item = self
+                        .selected
+                        .and_then(|i| self.queue.get(i))
+                        .filter(|d| d.picture_mode && d.status != DocStatus::Translating)
+                        .map(|d| d.id);
+                    let enabled = pic_item.is_some() || !self.input.trim().is_empty();
+                    if ui.add_enabled(enabled, b)
                         .on_hover_text("Ctrl+Enter")
                         .clicked()
                     {
-                        self.start_translation();
+                        match pic_item {
+                            Some(id) => self.translate_picture_item(ui.ctx(), id),
+                            None => self.start_translation(),
+                        }
                     }
                 }
             });
@@ -1001,6 +1009,10 @@ impl TxyneApp {
                 ui.set_width(pane_w);
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     egui::ScrollArea::vertical().id_salt("in").max_height(pane_h - 16.0).show(ui, |ui| {
+                        if let Some(pt) = &pic {
+                            ui.add(egui::Image::new(&pt.src).max_size(egui::vec2(ui.available_width(), pane_h - 24.0)));
+                            return;
+                        }
                         let te = egui::TextEdit::multiline(&mut self.input)
                             .hint_text("Type, paste, or click 🎤 and speak…")
                             .desired_width(f32::INFINITY)
@@ -1057,6 +1069,17 @@ impl TxyneApp {
                 ui.set_width(pane_w);
                 egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).show(ui, |ui| {
                     egui::ScrollArea::vertical().id_salt("out").max_height(pane_h - 16.0).stick_to_bottom(self.busy).show(ui, |ui| {
+                        if let Some(pt) = &pic {
+                            match &pt.out {
+                                Some(out) => {
+                                    ui.add(egui::Image::new(out).max_size(egui::vec2(ui.available_width(), pane_h - 24.0)));
+                                }
+                                None => {
+                                    ui.label(RichText::new("Press Translate to make the translated picture.").weak());
+                                }
+                            }
+                            return;
+                        }
                         let mut shown = self.output.as_str();
                         let te = egui::TextEdit::multiline(&mut shown)
                             .hint_text("Translation")
@@ -1309,13 +1332,8 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
             Some((i, QueueAction::Translate)) => {
                 self.queue_auto = false;
                 if self.queue[i].picture_mode {
-                    if !self.busy {
-                        let d = &mut self.queue[i];
-                        d.status = DocStatus::Translating;
-                        d.picture = None;
-                        let (id, path) = (d.id, d.source.clone());
-                        self.spawn_picture(ui.ctx(), id, path);
-                    }
+                    let id = self.queue[i].id;
+                    self.translate_picture_item(ui.ctx(), id);
                 } else {
                     self.start_queue_item(i);
                 }
@@ -2862,6 +2880,13 @@ impl QueuedDoc {
     fn can_translate(&self) -> bool {
         matches!(self.status, DocStatus::Ready | DocStatus::TranslateFailed(_) | DocStatus::Done)
     }
+}
+
+/// A keep-picture queue item's pictures: as dropped, and translated once Translate has run.
+#[derive(Clone)]
+struct PicTex {
+    src: egui::TextureHandle,
+    out: Option<egui::TextureHandle>,
 }
 
 /// What a row of the document queue was asked to do.
