@@ -84,7 +84,14 @@ pub fn render(img: &RgbImage, items: &[(Line, String)]) -> RgbImage {
     let mask = dilate(&mask, w, h);
     inpaint(&mut out, &mask);
 
-    // 2) Write the translation, fitted into the box height and width.
+    // 2) Write the translation. One size for all lines (from the median box height), so
+    // rows match; a line is made smaller only when it would not fit its box width.
+    let mut heights: Vec<f32> = items
+        .iter()
+        .map(|(l, _)| (l.bbox[3] - l.bbox[1]).max(1.0))
+        .collect();
+    heights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let base = (heights[heights.len() / 2] * 1.0).max(9.0);
     for (idx, (line, text)) in items.iter().enumerate() {
         let [x0, y0, x1, y1] = clamp_box(line.bbox, w, h);
         let (ink, density) = styles[idx];
@@ -92,7 +99,7 @@ pub fn render(img: &RgbImage, items: &[(Line, String)]) -> RgbImage {
             .expect("bundled font is valid");
         let box_h = (y1 - y0).max(1) as f32;
         let box_w = (x1 - x0).max(1) as f32;
-        let mut size = (box_h * 1.15).max(9.0);
+        let mut size = base;
         while size > 9.0 && text_width(&font, size, text) > box_w {
             size -= 0.5;
         }

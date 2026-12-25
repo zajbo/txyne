@@ -23,6 +23,8 @@ const DET_THRESH: f32 = 0.3;
 const BOX_THRESH: f32 = 0.6;
 /// How much a detected text area grows (DB "unclip" ratio).
 const UNCLIP: f32 = 1.6;
+/// Lowest average confidence of a read line that is kept.
+const MIN_CONF: f32 = 0.6;
 /// Height every line is read at.
 const REC_H: u32 = 48;
 
@@ -63,8 +65,14 @@ pub fn read_lines(img: &RgbImage) -> anyhow::Result<Vec<Line>> {
     let mut lines = Vec::new();
     for b in boxes {
         let crop = img.view(b[0], b[1], b[2] - b[0], b[3] - b[1]).to_image();
-        let text = recognise(m, &crop)?;
+        let (text, conf) = recognise(m, &crop)?;
         let text = text.trim().to_string();
+        // Icons and graphics come out as a stray character or with low confidence: keep real text only.
+        let letters = text.chars().filter(|c| c.is_alphanumeric()).count();
+        if conf < MIN_CONF || letters < 2 {
+            log::info!("OCR: skipped {text:?} (confidence {conf:.2})");
+            continue;
+        }
         if !text.is_empty() {
             lines.push(Line { text, bbox: [b[0] as f32, b[1] as f32, b[2] as f32, b[3] as f32] });
         }
@@ -181,10 +189,11 @@ fn components(prob: &[f32], w: usize, h: usize) -> Vec<Component> {
 }
 
 /// Reads one cropped line: resized to a fixed height, then CTC greedy decoding.
-fn recognise(m: &Models, crop: &RgbImage) -> anyhow::Result<String> {
+/// Returns the text and the average confidence of its characters.
+fn recognise(m: &Models, crop: &RgbImage) -> anyhow::Result<(String, f32)> {
     let (cw, ch) = crop.dimensions();
     if cw == 0 || ch == 0 {
-        return Ok(String::new());
+        return Ok((String::new(), 0.0));
     }
     let w = ((cw as f32 * REC_H as f32 / ch as f32).round().max(8.0) as u32).min(960);
     let resized = image::imageops::resize(crop, w, REC_H, image::imageops::FilterType::Triangle);
@@ -211,22 +220,26 @@ fn recognise(m: &Models, crop: &RgbImage) -> anyhow::Result<String> {
     }
     let mut text = String::new();
     let mut prev = 0usize;
+    let (mut conf_sum, mut conf_n) = (0f32, 0u32);
     for t in 0..steps {
         let row = &probs[t * classes..(t + 1) * classes];
-        let best = row
+        let (best, best_p) = row
             .iter()
             .enumerate()
             .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(i, _)| i)
-            .unwrap_or(0);
+            .map(|(i, p)| (i, *p))
+            .unwrap_or((0, 0.0));
         if best != prev && best != 0 {
             if let Some(c) = m.chars.get(best) {
                 text.push_str(c);
+                conf_sum += best_p;
+                conf_n += 1;
             }
         }
         prev = best;
     }
-    Ok(text)
+    let conf = if conf_n == 0 { 0.0 } else { conf_sum / conf_n as f32 };
+    Ok((text, conf))
 }
 
 
