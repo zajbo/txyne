@@ -100,6 +100,9 @@ pub struct TxyneApp {
     pic_tx: Sender<(u64, Result<(Vec<u8>, String), String>)>,
     pic_rx: Receiver<(u64, Result<(Vec<u8>, String), String>)>,
     picture_note: Option<String>,
+    /// The picture on the left (as dropped) and its translation on the right.
+    pic_src_tex: Option<egui::TextureHandle>,
+    pic_out_tex: Option<egui::TextureHandle>,
     /// File name of the document currently shown in the input field.
     doc_name: Option<String>,
     /// Source of the last document read or shown. Save suggests its name, also after Clear or pasted text.
@@ -245,6 +248,8 @@ impl TxyneApp {
             pic_tx,
             pic_rx,
             picture_note: None,
+            pic_src_tex: None,
+            pic_out_tex: None,
             doc_name: None,
             last_source: None,
             engine: Engine::new(),
@@ -347,6 +352,14 @@ impl TxyneApp {
         if self.cfg.keep_picture && paths.len() == 1 && crate::docs::is_image(&paths[0]) {
             // The picture waits in the queue like other files; Translate makes the picture, Save writes it.
             let path = paths[0].clone();
+            self.pic_out_tex = None;
+            self.pic_src_tex = image::open(&path)
+                .ok()
+                .map(|im| im.to_rgb8())
+                .map(|rgb| {
+                    let ci = egui::ColorImage::from_rgb([rgb.width() as usize, rgb.height() as usize], rgb.as_raw());
+                    ctx.load_texture("picture-source", ci, egui::TextureOptions::LINEAR)
+                });
             let id = self.next_doc_id;
             self.next_doc_id += 1;
             self.last_source = Some(path.clone());
@@ -787,16 +800,25 @@ impl TxyneApp {
         });
     }
 
-    fn poll_misc(&mut self) {
+    fn poll_misc(&mut self, ctx: &egui::Context) {
         while let Ok((id, res)) = self.pic_rx.try_recv() {
-            if let Some(d) = self.queue.iter_mut().find(|d| d.id == id) {
-                match res {
-                    Ok((png, tgt)) => {
+            match res {
+                Ok((png, tgt)) => {
+                    if let Ok(im) = image::load_from_memory(&png) {
+                        let rgb = im.to_rgb8();
+                        let ci = egui::ColorImage::from_rgb([rgb.width() as usize, rgb.height() as usize], rgb.as_raw());
+                        self.pic_out_tex = Some(ctx.load_texture("picture-result", ci, egui::TextureOptions::LINEAR));
+                    }
+                    if let Some(d) = self.queue.iter_mut().find(|d| d.id == id) {
                         d.picture = Some(png);
                         d.target = tgt;
                         d.status = DocStatus::Done;
                     }
-                    Err(e) => d.status = DocStatus::TranslateFailed(e),
+                }
+                Err(e) => {
+                    if let Some(d) = self.queue.iter_mut().find(|d| d.id == id) {
+                        d.status = DocStatus::TranslateFailed(e);
+                    }
                 }
             }
         }
@@ -885,8 +907,23 @@ impl TxyneApp {
 
     // ------------------------------------------------------------ UI: translate
 
+    /// Keep-picture mode: the dropped picture on the left, its translation on the right.
+    fn ui_picture_pair(&self, ui: &mut egui::Ui) {
+        let Some(src) = self.pic_src_tex.clone() else { return };
+        ui.columns(2, |cols| {
+            cols[0].label(RichText::new("Original").weak().small());
+            cols[0].add(egui::Image::new(&src).max_width(cols[0].available_width()));
+            cols[1].label(RichText::new("Translated (press Translate)").weak().small());
+            if let Some(out) = &self.pic_out_tex {
+                cols[1].add(egui::Image::new(out).max_width(cols[1].available_width()));
+            }
+        });
+        ui.separator();
+    }
+
     fn ui_translate(&mut self, ui: &mut egui::Ui) {
         self.update_detection();
+        self.ui_picture_pair(ui);
         // Language bar
         ui.horizontal(|ui| {
             // Source language: model auto-detection, or a manual list.
@@ -2439,7 +2476,7 @@ impl eframe::App for TxyneApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events();
         self.poll_translation();
-        self.poll_misc();
+        self.poll_misc(ctx);
         self.refresh_resources();
         ctx.set_theme(match self.cfg.theme.as_str() {
             "light" => egui::ThemePreference::Light,
