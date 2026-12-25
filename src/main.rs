@@ -15,6 +15,7 @@ mod hw;
 mod lang;
 mod llm;
 mod models;
+mod ocr;
 mod update;
 mod platform;
 mod voice;

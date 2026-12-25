@@ -105,16 +105,14 @@ pub fn render(img: &RgbImage, items: &[(Line, String)]) -> RgbImage {
     out
 }
 
-/// Full pipeline for one picture. `locate` returns the vision model's answer about where the
-/// text is (see `parse_boxes`); `translate` turns one text into another. All lines go to
+/// Full pipeline for one picture. `lines` are where the text is and what it says (from the
+/// bundled OCR or `parse_boxes`); `translate` turns one text into another. All lines go to
 /// `translate` in one numbered request, so the translation keeps the order of the lines.
 pub fn translate_image(
     img: &RgbImage,
-    locate: impl FnOnce(&RgbImage) -> anyhow::Result<String>,
+    lines: Vec<Line>,
     translate: impl Fn(&str) -> anyhow::Result<String>,
 ) -> anyhow::Result<RgbImage> {
-    let answer = locate(img)?;
-    let lines = parse_boxes(&answer, img.width(), img.height());
     if lines.is_empty() {
         anyhow::bail!("No text lines were found in the picture.");
     }

@@ -14,6 +14,7 @@ pub enum LlmEvent {
     Error(String),
 }
 
+#[derive(Clone)]
 pub struct Request {
     pub base_url: String,
     pub api_key: String,

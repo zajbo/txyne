@@ -263,7 +263,7 @@ pub fn install(spec: String, p: Arc<Progress>) {
 
 static ORT_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 
-fn init_ort() -> anyhow::Result<()> {
+pub(crate) fn init_ort() -> anyhow::Result<()> {
     let r = ORT_INIT.get_or_init(|| {
         ort::init_from(ort_dll().to_string_lossy().to_string())
             .map_err(|e| e.to_string())

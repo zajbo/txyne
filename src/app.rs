@@ -96,6 +96,10 @@ pub struct TxyneApp {
     queue_auto: bool,
     doc_tx: Sender<DocRead>,
     doc_rx: Receiver<DocRead>,
+    /// Result of a picture translation (the saved file, or the error).
+    pic_tx: Sender<Result<std::path::PathBuf, String>>,
+    pic_rx: Receiver<Result<std::path::PathBuf, String>>,
+    picture_note: Option<String>,
     /// File name of the document currently shown in the input field.
     doc_name: Option<String>,
     /// Source of the last document read or shown. Save suggests its name, also after Clear or pasted text.
@@ -146,6 +150,7 @@ impl TxyneApp {
         let ctx = cc.egui_ctx.clone();
         setup_style(&ctx);
         let (doc_tx, doc_rx) = channel();
+        let (pic_tx, pic_rx) = channel();
 
         #[cfg(windows)]
         {
@@ -237,6 +242,9 @@ impl TxyneApp {
             queue_auto: false,
             doc_tx,
             doc_rx,
+            pic_tx,
+            pic_rx,
+            picture_note: None,
             doc_name: None,
             last_source: None,
             engine: Engine::new(),
@@ -336,6 +344,11 @@ impl TxyneApp {
     fn start_documents(&mut self, ctx: &egui::Context, paths: Vec<std::path::PathBuf>) {
         self.tab = Tab::Translate;
         self.error = None;
+        if self.cfg.keep_picture && paths.len() == 1 && crate::docs::is_image(&paths[0]) {
+            self.picture_note = Some("Translating the text in the picture…".into());
+            self.spawn_picture(ctx, paths[0].clone());
+            return;
+        }
         // Every dropped file goes into the list. A single file is also shown in the input pane once read.
         let single = paths.len() == 1;
         for path in paths {
@@ -356,6 +369,18 @@ impl TxyneApp {
             });
             self.spawn_read(ctx, id, path);
         }
+    }
+
+    fn spawn_picture(&self, ctx: &egui::Context, path: std::path::PathBuf) {
+        let tx = self.pic_tx.clone();
+        let ctx = ctx.clone();
+        let cfg = self.cfg.clone();
+        let engine = self.engine.clone();
+        std::thread::spawn(move || {
+            let result = translate_picture(&path, &cfg, &engine);
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
     }
 
     fn spawn_read(&self, ctx: &egui::Context, id: u64, path: std::path::PathBuf) {
@@ -733,6 +758,12 @@ impl TxyneApp {
     }
 
     fn poll_misc(&mut self) {
+        while let Ok(res) = self.pic_rx.try_recv() {
+            self.picture_note = Some(match res {
+                Ok(p) => format!("Translated picture saved: {}", p.display()),
+                Err(e) => format!("Could not translate the picture: {e}"),
+            });
+        }
         while let Ok(msg) = self.doc_rx.try_recv() {
             let id = msg.id;
             if let Some(d) = self.queue.iter_mut().find(|d| d.id == id) {
@@ -963,6 +994,9 @@ impl TxyneApp {
                     });
                 });
                 ui.horizontal(|ui| {
+                    if let Some(n) = &self.picture_note {
+                        ui.label(RichText::new(n).weak());
+                    }
                     if let Some(e) = &self.error {
                         err_label(ui, format!("⚠ {e}"));
                     }
@@ -1849,6 +1883,12 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                 ui.end_row();
                 Self::prompt_editor(ui, "System prompt", &mut self.cfg.system_prompt, "Placeholders: {source} {target}", DEFAULT_PROMPT, &mut changed);
                 Self::prompt_editor(ui, "OCR/Vision prompt", &mut self.cfg.image_prompt, "Sent with every image", crate::config::DEFAULT_IMAGE_PROMPT, &mut changed);
+                ui.label("Pictures");
+                changed |= ui
+                    .checkbox(&mut self.cfg.keep_picture, "Translate the text inside a dropped picture and keep the picture (built-in OCR)")
+                    .on_hover_text("Saves a translated copy next to the picture. Off: the picture is read as text by the vision model.")
+                    .changed();
+                ui.end_row();
             });
 
             section(ui, "Languages");
@@ -2526,6 +2566,56 @@ fn output_ext_for(name: &str) -> String {
         return "txt".into();
     }
     path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
+}
+
+/// Translates the text inside a picture and saves the copy next to it (`name-<code>.png`).
+/// The lines are found by the built-in OCR; the translation runs on the configured model.
+fn translate_picture(path: &std::path::Path, cfg: &crate::config::Config, engine: &crate::engine::Engine) -> Result<std::path::PathBuf, String> {
+    let img = image::open(path).map_err(|e| e.to_string())?.to_rgb8();
+    let lines = crate::ocr::read_lines(&img).map_err(|e| format!("{e:#}"))?;
+    if lines.is_empty() {
+        return Err("no text found in the picture".into());
+    }
+    let (base, key, model) = match cfg.backend {
+        Backend::Api => (cfg.api_url.clone(), cfg.api_key.clone(), cfg.api_model.clone()),
+        Backend::Local => {
+            engine.ensure_running(cfg).map_err(|e| e.to_string())?;
+            (Engine::base_url(cfg), String::new(), cfg.local_model.clone())
+        }
+    };
+    let codes: Vec<String> = lang::all().into_iter().map(|l| l.0).collect();
+    let code_refs: Vec<&str> = codes.iter().map(String::as_str).collect();
+    let joined: String = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+    let src = llm::detect_language(&base, &key, &model, &joined, &code_refs).unwrap_or_default();
+    let tgt = lang::smart_target(&src, &cfg.primary_lang, &cfg.secondary_lang);
+    let src_name = if src.is_empty() { "the source language".to_string() } else { lang::name(&src).to_string() };
+    let template = llm::Request {
+        base_url: base,
+        api_key: key,
+        model,
+        system: cfg.system_prompt.replace("{source}", &src_name).replace("{target}", &lang::name(&tgt)),
+        user: String::new(),
+        temperature: cfg.temperature,
+    };
+    let translate = |numbered: &str| -> anyhow::Result<String> {
+        let (tx, rx) = channel::<LlmEvent>();
+        llm::translate_chunks(template.clone(), numbered, tx, Arc::new(AtomicBool::new(false)), || {});
+        let mut out = String::new();
+        for ev in rx.try_iter() {
+            match ev {
+                LlmEvent::Token(t) => out.push_str(&t),
+                LlmEvent::Error(e) => anyhow::bail!(e),
+                _ => {}
+            }
+        }
+        Ok(out)
+    };
+    let out = crate::imgtrans::translate_image(&img, lines, translate).map_err(|e| format!("{e:#}"))?;
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "picture".into());
+    let dir = path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
+    let target = dir.join(format!("{stem}-{tgt}.png"));
+    out.save(&target).map_err(|e| e.to_string())?;
+    Ok(target)
 }
 
 /// Reads a dropped file: images through the vision model (OCR), everything else by `docs`.
