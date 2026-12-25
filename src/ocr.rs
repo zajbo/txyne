@@ -59,6 +59,7 @@ fn models() -> anyhow::Result<&'static Models> {
 pub fn read_lines(img: &RgbImage) -> anyhow::Result<Vec<Line>> {
     let m = models()?;
     let boxes = detect(m, img)?;
+    log::info!("OCR: {} text areas found", boxes.len());
     let mut lines = Vec::new();
     for b in boxes {
         let crop = img.view(b[0], b[1], b[2] - b[0], b[3] - b[1]).to_image();
@@ -98,6 +99,10 @@ fn detect(m: &Models, img: &RgbImage) -> anyhow::Result<Vec<[u32; 4]>> {
     let mut det = m.det.lock().map_err(|_| anyhow::anyhow!("OCR detector busy"))?;
     let out = det.run(ort::inputs![input])?;
     let (_, prob) = out[0].try_extract_tensor::<f32>()?;
+    if prob.len() < (rw * rh) as usize {
+        anyhow::bail!("OCR detector returned {} values for a {rw}x{rh} map", prob.len());
+    }
+    let prob = &prob[..(rw * rh) as usize];
     let fx = w as f32 / rw as f32;
     let fy = h as f32 / rh as f32;
     let mut boxes = Vec::new();
@@ -196,8 +201,14 @@ fn recognise(m: &Models, crop: &RgbImage) -> anyhow::Result<String> {
     let mut rec = m.rec.lock().map_err(|_| anyhow::anyhow!("OCR reader busy"))?;
     let out = rec.run(ort::inputs![input])?;
     let (shape, probs) = out[0].try_extract_tensor::<f32>()?;
+    if shape.len() != 3 || shape[1] <= 0 || shape[2] <= 0 {
+        anyhow::bail!("OCR reader returned an unexpected shape {shape:?}");
+    }
     let steps = shape[1] as usize;
     let classes = shape[2] as usize;
+    if probs.len() < steps * classes {
+        anyhow::bail!("OCR reader returned {} values for {steps}x{classes}", probs.len());
+    }
     let mut text = String::new();
     let mut prev = 0usize;
     for t in 0..steps {
@@ -217,4 +228,5 @@ fn recognise(m: &Models, crop: &RgbImage) -> anyhow::Result<String> {
     }
     Ok(text)
 }
+
 

@@ -51,7 +51,6 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
 
 # Linux build is only for development / UI screenshots.
 [target.'cfg(target_os = "linux")'.dependencies]

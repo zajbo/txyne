@@ -377,7 +377,19 @@ impl TxyneApp {
         let cfg = self.cfg.clone();
         let engine = self.engine.clone();
         std::thread::spawn(move || {
-            let result = translate_picture(&path, &cfg, &engine);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| translate_picture(&path, &cfg, &engine)))
+                .unwrap_or_else(|p| {
+                    let msg = p
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_else(|| "unknown error".into());
+                    log::error!("picture: panic: {msg}");
+                    Err(format!("internal error: {msg}"))
+                });
+            if let Err(e) = &result {
+                log::error!("picture: failed: {e}");
+            }
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -2571,8 +2583,11 @@ fn output_ext_for(name: &str) -> String {
 /// Translates the text inside a picture and saves the copy next to it (`name-<code>.png`).
 /// The lines are found by the built-in OCR; the translation runs on the configured model.
 fn translate_picture(path: &std::path::Path, cfg: &crate::config::Config, engine: &crate::engine::Engine) -> Result<std::path::PathBuf, String> {
+    log::info!("picture: start {}", path.display());
     let img = image::open(path).map_err(|e| e.to_string())?.to_rgb8();
+    log::info!("picture: loaded {}x{}", img.width(), img.height());
     let lines = crate::ocr::read_lines(&img).map_err(|e| format!("{e:#}"))?;
+    log::info!("picture: {} lines read", lines.len());
     if lines.is_empty() {
         return Err("no text found in the picture".into());
     }
@@ -2588,6 +2603,7 @@ fn translate_picture(path: &std::path::Path, cfg: &crate::config::Config, engine
     let joined: String = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
     let src = llm::detect_language(&base, &key, &model, &joined, &code_refs).unwrap_or_default();
     let tgt = lang::smart_target(&src, &cfg.primary_lang, &cfg.secondary_lang);
+    log::info!("picture: source {src:?}, target {tgt}");
     let src_name = if src.is_empty() { "the source language".to_string() } else { lang::name(&src).to_string() };
     let template = llm::Request {
         base_url: base,
@@ -2604,17 +2620,23 @@ fn translate_picture(path: &std::path::Path, cfg: &crate::config::Config, engine
         for ev in rx.try_iter() {
             match ev {
                 LlmEvent::Token(t) => out.push_str(&t),
-                LlmEvent::Error(e) => anyhow::bail!(e),
+                LlmEvent::Error(e) => {
+                    log::error!("picture: translation failed: {e}");
+                    anyhow::bail!(e)
+                }
                 _ => {}
             }
         }
+        log::info!("picture: translated {} characters", out.len());
         Ok(out)
     };
     let out = crate::imgtrans::translate_image(&img, lines, translate).map_err(|e| format!("{e:#}"))?;
+    log::info!("picture: rendered");
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "picture".into());
     let dir = path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
     let target = dir.join(format!("{stem}-{tgt}.png"));
     out.save(&target).map_err(|e| e.to_string())?;
+    log::info!("picture: saved {}", target.display());
     Ok(target)
 }
 
