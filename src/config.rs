@@ -76,6 +76,9 @@ pub struct Config {
     pub image_prompt: String,
     /// Seconds to wait for the model's answer to one image (slow CPUs need a lot).
     pub image_timeout_s: u32,
+    /// Translate the text inside a dropped picture and save a translated copy of the picture.
+    #[serde(default)]
+    pub keep_picture: bool,
     /// Vision projector (`mmproj-*.gguf`) for an OCR run. Set only on a copy of the config, never saved.
     #[serde(skip)]
     pub mmproj_file: String,
@@ -135,6 +138,7 @@ impl Default for Config {
             image_model: String::new(),
             image_prompt: DEFAULT_IMAGE_PROMPT.into(),
             image_timeout_s: 5000,
+            keep_picture: false,
             mmproj_file: String::new(),
             engine_variant: EngineVariant::Cpu,
             local_model: String::new(),

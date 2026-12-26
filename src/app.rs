@@ -97,6 +97,12 @@ pub struct TxyneApp {
     queue_auto: bool,
     doc_tx: Sender<DocRead>,
     doc_rx: Receiver<DocRead>,
+    /// Result of a picture translation (the saved file, or the error).
+    pic_tx: Sender<(u64, Result<(Vec<u8>, String), String>)>,
+    pic_rx: Receiver<(u64, Result<(Vec<u8>, String), String>)>,
+    picture_note: Option<String>,
+    /// Pictures of the keep-picture queue items: the picture as dropped and its translation.
+    pic_tex: std::collections::HashMap<u64, PicTex>,
     /// File name of the document currently shown in the input field.
     doc_name: Option<String>,
     /// "Save with format" is running: its result (the saved file name, or an error).
@@ -173,6 +179,7 @@ impl TxyneApp {
         let ctx = cc.egui_ctx.clone();
         setup_style(&ctx);
         let (doc_tx, doc_rx) = channel();
+        let (pic_tx, pic_rx) = channel();
 
         #[cfg(windows)]
         {
@@ -264,6 +271,10 @@ impl TxyneApp {
             queue_auto: false,
             doc_tx,
             doc_rx,
+            pic_tx,
+            pic_rx,
+            picture_note: None,
+            pic_tex: std::collections::HashMap::new(),
             doc_name: None,
             keep_rx: None,
             pdf_src: None,
@@ -463,6 +474,16 @@ impl TxyneApp {
             let id = self.next_doc_id;
             self.next_doc_id += 1;
             self.last_source = Some(path.clone());
+            // Pictures and scanned PDFs (no text layer) are read only when Translate runs: no OCR while dropping.
+            let scan = is_pdf(&path) && !crate::pdfkeep::has_text_layer(&path);
+            let picture = crate::docs::is_image(&path) || scan;
+            if self.cfg.keep_picture && picture {
+                self.add_picture_item(ctx, id, &path);
+                if single {
+                    self.selected = Some(self.queue.len() - 1);
+                }
+                continue;
+            }
             if single {
                 self.pending_select = Some(id);
             }
@@ -470,13 +491,71 @@ impl TxyneApp {
                 id,
                 source: path.clone(),
                 name: file_name(&path),
-                status: DocStatus::Reading,
+                status: if picture { DocStatus::Ready } else { DocStatus::Reading },
                 text: String::new(),
                 output: String::new(),
                 target: String::new(),
+                picture_mode: false,
+                picture: None,
+                needs_read: picture,
+                translate_after_read: false,
             });
-            self.spawn_read(ctx, id, path);
+            if picture {
+                if single {
+                    self.select_queue_item(self.queue.len() - 1);
+                }
+            } else {
+                self.spawn_read(ctx, id, path);
+            }
         }
+    }
+
+    /// Keep-picture item: a picture (or a scanned PDF) that Translate turns into a translated copy in its own layout.
+    fn add_picture_item(&mut self, ctx: &egui::Context, id: u64, path: &std::path::Path) {
+        if let Ok(im) = image::open(path) {
+            let rgb = im.to_rgb8();
+            let ci = egui::ColorImage::from_rgb([rgb.width() as usize, rgb.height() as usize], rgb.as_raw());
+            let src = ctx.load_texture("picture-source", ci, egui::TextureOptions::LINEAR);
+            self.pic_tex.insert(id, PicTex { src, out: None });
+        }
+        self.queue.push(QueuedDoc {
+            id,
+            source: path.to_path_buf(),
+            name: file_name(path),
+            status: DocStatus::Ready,
+            text: String::new(),
+            output: String::new(),
+            target: String::new(),
+            picture_mode: true,
+            picture: None,
+            needs_read: false,
+            translate_after_read: false,
+        });
+    }
+
+    fn spawn_picture(&self, ctx: &egui::Context, id: u64, path: std::path::PathBuf) {
+        // Its result is the picture as PNG bytes and the target language code.
+        let tx = self.pic_tx.clone();
+        let ctx = ctx.clone();
+        let cfg = self.cfg.clone();
+        let engine = self.engine.clone();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| translate_picture(&path, &cfg, &engine)))
+                .unwrap_or_else(|p| {
+                    let msg = p
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_else(|| "unknown error".into());
+                    log::error!("picture: panic: {msg}");
+                    Err(format!("internal error: {msg}"))
+                });
+            if let Err(e) = &result {
+                log::error!("picture: failed: {e}");
+            }
+            let _ = tx.send((id, result));
+            ctx.request_repaint();
+        });
     }
 
     fn spawn_read(&self, ctx: &egui::Context, id: u64, path: std::path::PathBuf) {
@@ -566,6 +645,11 @@ impl TxyneApp {
 
     /// Translate button: a file in a format that keeps its layout is translated as that file; anything else as text.
     fn translate_clicked(&mut self, ctx: &egui::Context) {
+        // A picture or scan that is not read yet: its OCR runs now.
+        if let Some(i) = self.selected.filter(|&i| self.queue.get(i).is_some_and(|d| d.needs_read)) {
+            self.start_queue_item(i);
+            return;
+        }
         if self.file_translation_candidate() {
             self.start_kept_translation(ctx);
         } else {
@@ -664,16 +748,47 @@ impl TxyneApp {
         if self.busy || i >= self.queue.len() {
             return;
         }
+        let ctx = self.ctx.clone();
+        self.selected = Some(i);
+        if self.queue[i].picture_mode {
+            let id = self.queue[i].id;
+            self.translate_picture_item(&ctx, id);
+            return;
+        }
+        if self.queue[i].needs_read {
+            // OCR runs now, when translation is asked for, not while the files are dropped.
+            self.queue[i].needs_read = false;
+            self.queue[i].translate_after_read = true;
+            self.queue[i].status = DocStatus::Reading;
+            let (id, path) = (self.queue[i].id, self.queue[i].source.clone());
+            self.spawn_read(&ctx, id, path);
+            return;
+        }
         self.input = self.queue[i].text.clone();
         self.doc_name = Some(self.queue[i].name.clone());
         self.last_source = Some(self.queue[i].source.clone());
         self.queue[i].status = DocStatus::Translating;
         self.translating = Some(i);
-        self.selected = Some(i);
         self.start_translation();
         if !self.busy {
             self.translating = None;
             self.queue[i].status = DocStatus::TranslateFailed("Nothing to translate".into());
+            self.advance_queue();
+        }
+    }
+
+    /// "Translate all": starts the next waiting item, once nothing else is being read or translated.
+    /// A failed item is shown with its error, and the next one goes on.
+    fn advance_queue(&mut self) {
+        if !self.queue_auto {
+            return;
+        }
+        if self.busy || self.queue.iter().any(|d| matches!(d.status, DocStatus::Reading | DocStatus::Translating)) {
+            return;
+        }
+        match self.queue.iter().position(|d| d.is_pending()) {
+            Some(next) => self.start_queue_item(next),
+            None => self.queue_auto = false,
         }
     }
 
@@ -683,7 +798,6 @@ impl TxyneApp {
         match self.error.clone() {
             Some(e) => {
                 self.queue[i].status = DocStatus::TranslateFailed(e);
-                self.queue_auto = false;
             }
             None => {
                 self.queue[i].output = self.output.clone();
@@ -691,12 +805,7 @@ impl TxyneApp {
                 self.queue[i].status = DocStatus::Done;
             }
         }
-        if self.queue_auto {
-            match self.queue.iter().position(|d| d.is_pending()) {
-                Some(next) => self.start_queue_item(next),
-                None => self.queue_auto = false,
-            }
-        }
+        self.advance_queue();
     }
 
     /// Preview of the translation in its original format: Markdown is rendered, HTML opens in the browser
@@ -753,6 +862,15 @@ impl TxyneApp {
         if !open {
             self.show_preview = false;
         }
+    }
+
+    /// Translates the keep-picture queue item `id` in the background; its result comes back in `poll_misc`.
+    fn translate_picture_item(&mut self, ctx: &egui::Context, id: u64) {
+        let Some(d) = self.queue.iter_mut().find(|d| d.id == id) else { return };
+        d.status = DocStatus::Translating;
+        d.picture = None;
+        let path = d.source.clone();
+        self.spawn_picture(ctx, id, path);
     }
 
     fn start_translation(&mut self) {
@@ -985,6 +1103,49 @@ impl TxyneApp {
     }
 
     fn poll_misc(&mut self) {
+        let ctx = self.ctx.clone();
+        while let Ok((id, res)) = self.pic_rx.try_recv() {
+            match res {
+                Ok((png, tgt)) => {
+                    if let (Ok(im), Some(pt)) = (image::load_from_memory(&png), self.pic_tex.get_mut(&id)) {
+                        let rgb = im.to_rgb8();
+                        let ci = egui::ColorImage::from_rgb([rgb.width() as usize, rgb.height() as usize], rgb.as_raw());
+                        pt.out = Some(ctx.load_texture("picture-result", ci, egui::TextureOptions::LINEAR));
+                    }
+                    if let Some(d) = self.queue.iter_mut().find(|d| d.id == id) {
+                        d.picture = Some(png);
+                        d.target = tgt;
+                        d.status = DocStatus::Done;
+                    }
+                    // A translated scanned PDF is shown on the right, as the PDF made by Save with format.
+                    let pdf = self
+                        .queue
+                        .iter()
+                        .find(|d| d.id == id)
+                        .filter(|d| is_pdf(&d.source))
+                        .map(|d| (d.source.clone(), d.target.clone(), d.picture.clone()));
+                    if let Some((src, tgt, Some(bytes))) = pdf {
+                        let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "picture".into());
+                        let stamp = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis())
+                            .unwrap_or_default();
+                        let dir = std::env::temp_dir().join(format!("txyne-picture-out-{stamp}"));
+                        let dst = dir.join(format!("{stem}-{tgt}.pdf"));
+                        if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&dst, &bytes).is_ok() {
+                            self.pdf_out = Some(crate::pdfview::start(&dst, &ctx));
+                            self.pdf_out_src = Some(src);
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Some(d) = self.queue.iter_mut().find(|d| d.id == id) {
+                        d.status = DocStatus::TranslateFailed(e);
+                    }
+                }
+            }
+            self.advance_queue();
+        }
         let finished = self.keep_rx.as_ref().and_then(|rx| rx.try_recv().ok());
         if let Some(result) = finished {
             self.keep_rx = None;
@@ -1011,13 +1172,20 @@ impl TxyneApp {
         }
         while let Ok(msg) = self.doc_rx.try_recv() {
             let id = msg.id;
+            let mut translate_now = false;
             if let Some(d) = self.queue.iter_mut().find(|d| d.id == id) {
+                translate_now = std::mem::take(&mut d.translate_after_read);
                 match msg.result {
                     Ok(text) => {
                         d.text = text;
                         d.status = DocStatus::Ready;
                     }
                     Err(e) => d.status = DocStatus::ReadFailed(e),
+                }
+            }
+            if translate_now {
+                if let Some(i) = self.queue.iter().position(|d| d.id == id && d.status == DocStatus::Ready) {
+                    self.start_queue_item(i);
                 }
             }
             if self.pending_select == Some(id) {
@@ -1094,9 +1262,16 @@ impl TxyneApp {
 
     // ------------------------------------------------------------ UI: translate
 
+    /// The picture of the selected queue item, if it is a keep-picture item with a texture.
+    fn selected_pic(&self) -> Option<PicTex> {
+        let d = self.queue.get(self.selected?)?;
+        self.pic_tex.get(&d.id).cloned()
+    }
+
     fn ui_translate(&mut self, ui: &mut egui::Ui) {
         self.update_detection();
         self.update_pdf_views(ui.ctx());
+        let pic = self.selected_pic();
         // Language bar
         ui.horizontal(|ui| {
             // Source language: model auto-detection, or a manual list.
@@ -1151,12 +1326,23 @@ impl TxyneApp {
                 } else {
                     let b = egui::Button::new(RichText::new("Translate").strong())
                         .fill(accent());
-                    if ui.add_enabled(!self.input.trim().is_empty(), b)
+                    // A selected picture is translated as a picture; otherwise the input text is.
+                    let pic_item = self
+                        .selected
+                        .and_then(|i| self.queue.get(i))
+                        .filter(|d| d.picture_mode && d.status != DocStatus::Translating)
+                        .map(|d| d.id);
+                    let sel_unread = self.selected.and_then(|i| self.queue.get(i)).is_some_and(|d| d.needs_read);
+                    let enabled = pic_item.is_some() || sel_unread || !self.input.trim().is_empty();
+                    if ui.add_enabled(enabled, b)
                         .on_hover_text("Ctrl+Enter")
                         .clicked()
                     {
                         let ctx = ui.ctx().clone();
-                        self.translate_clicked(&ctx);
+                        match pic_item {
+                            Some(id) => self.translate_picture_item(&ctx, id),
+                            None => self.translate_clicked(&ctx),
+                        }
                     }
                 }
             });
@@ -1175,6 +1361,10 @@ impl TxyneApp {
                 ui.set_width(pane_w);
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     egui::ScrollArea::vertical().id_salt("in").max_height(pane_h - 16.0).show(ui, |ui| {
+                        if let Some(pt) = &pic {
+                            ui.add(egui::Image::new(&pt.src).max_size(egui::vec2(ui.available_width(), pane_h - 24.0)));
+                            return;
+                        }
                         if let Some(view) = self.pdf_src.as_ref() {
                             crate::pdfview::show(ui, view, pane_w - 24.0);
                             return;
@@ -1235,6 +1425,17 @@ impl TxyneApp {
                 ui.set_width(pane_w);
                 egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).show(ui, |ui| {
                     egui::ScrollArea::vertical().id_salt("out").max_height(pane_h - 16.0).stick_to_bottom(self.busy).show(ui, |ui| {
+                        if let Some(pt) = &pic {
+                            match &pt.out {
+                                Some(out) => {
+                                    ui.add(egui::Image::new(out).max_size(egui::vec2(ui.available_width(), pane_h - 24.0)));
+                                }
+                                None => {
+                                    ui.label(RichText::new("Press Translate to make the translated picture.").weak());
+                                }
+                            }
+                            return;
+                        }
                         if let Some(view) = self.pdf_out.as_ref() {
                             crate::pdfview::show(ui, view, pane_w - 24.0);
                             return;
@@ -1252,6 +1453,9 @@ impl TxyneApp {
                     });
                 });
                 ui.horizontal(|ui| {
+                    if let Some(n) = &self.picture_note {
+                        ui.label(RichText::new(n).weak());
+                    }
                     if let Some(e) = &self.error {
                         err_label(ui, format!("⚠ {e}"));
                     } else if self.keep_rx.is_some() {
@@ -1267,8 +1471,20 @@ impl TxyneApp {
                         if ui.add_enabled(!self.output.is_empty(), egui::Button::new("Preview")).clicked() {
                             self.show_preview = true;
                         }
-                        // Save as text beside Preview when only one document (or typed text) is translated.
-                        if self.queue.len() <= 1 && ui.add_enabled(!self.output.is_empty(), egui::Button::new("Save as text")).clicked() {
+                        // A translated picture is saved as PNG.
+                        let pic_sel = self
+                            .selected
+                            .and_then(|i| self.queue.get(i))
+                            .filter(|d| d.picture.is_some())
+                            .map(|d| (d.source.clone(), d.picture.clone().unwrap_or_default(), d.target.clone()));
+                        if let Some((src, png, tgt)) = pic_sel {
+                            if ui.button("Save").clicked() {
+                                if let Err(e) = save_picture(&src, &png, &tgt) {
+                                    self.error = Some(e);
+                                }
+                            }
+                        } else if self.queue.len() <= 1 && ui.add_enabled(!self.output.is_empty(), egui::Button::new("Save as text")).clicked() {
+                            // Save as text beside Preview when only one document (or typed text) is translated.
                             self.save_current_translation();
                         }
                         // A file in a format that keeps its layout: Save offers the file that Translate made, in its own format.
@@ -1306,11 +1522,12 @@ impl TxyneApp {
             .selected
             .filter(|&i| i < self.queue.len())
             .or_else(|| (self.queue.len() == 1).then_some(0));
+        let picture_item = shown.and_then(|i| self.queue.get(i)).is_some_and(|d| d.picture_mode);
         let wanted = shown
             .and_then(|i| self.queue.get(i))
             .map(|d| d.source.clone())
             .filter(|p| is_pdf(p))
-            .filter(|_| crate::babeldoc::ready());
+            .filter(|_| crate::babeldoc::ready() || picture_item);
         match wanted {
             Some(p) if self.pdf_src.as_ref().is_none_or(|v| v.path != p) => {
                 self.pdf_src = Some(crate::pdfview::start(&p, ctx));
@@ -1475,7 +1692,11 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                             if ui.add_enabled(!self.busy, egui::Button::new("Remove").small()).on_hover_text("Remove from list").clicked() {
                                 action = Some((i, QueueAction::Remove));
                             }
-                            if d.status == DocStatus::Done {
+                            if d.picture.is_some() {
+                                if ui.small_button("Save translation").clicked() {
+                                    action = Some((i, QueueAction::Save));
+                                }
+                            } else if d.status == DocStatus::Done {
                                 if ui.small_button("Save translation").clicked() {
                                     action = Some((i, QueueAction::Save));
                                 }
@@ -1534,18 +1755,28 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
         }
         if translate_all {
             self.queue_auto = true;
-            if let Some(next) = self.queue.iter().position(|d| d.is_pending()) {
-                self.start_queue_item(next);
-            }
+            self.advance_queue();
         }
         match action {
             Some((i, QueueAction::Translate)) => {
                 self.queue_auto = false;
-                self.start_queue_item(i);
+                if self.queue[i].picture_mode {
+                    let id = self.queue[i].id;
+                    self.translate_picture_item(ui.ctx(), id);
+                } else {
+                    self.start_queue_item(i);
+                }
             }
             Some((i, QueueAction::Copy)) => {
                 let text = self.queue[i].output.clone();
                 ui.ctx().copy_text(text);
+            }
+            Some((i, QueueAction::Save)) if self.queue[i].picture.is_some() => {
+                let d = &self.queue[i];
+                let (source, png, target) = (d.source.clone(), d.picture.clone().unwrap_or_default(), d.target.clone());
+                if let Err(e) = save_picture(&source, &png, &target) {
+                    self.error = Some(e);
+                }
             }
             Some((i, QueueAction::Save)) => {
                 let (source, text, target) = (
@@ -2193,6 +2424,12 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                 ui.end_row();
                 Self::prompt_editor(ui, "System prompt", &mut self.cfg.system_prompt, "Placeholders: {source} {target}", DEFAULT_PROMPT, &mut changed);
                 Self::prompt_editor(ui, "OCR/Vision prompt", &mut self.cfg.image_prompt, "Sent with every image", crate::config::DEFAULT_IMAGE_PROMPT, &mut changed);
+                ui.label("Pictures");
+                changed |= ui
+                    .checkbox(&mut self.cfg.keep_picture, "Keep text formatting in pictures after translate")
+                    .on_hover_text("Pictures and scanned PDFs are translated in place: the text changes, the layout stays. Save writes the file. Off: the picture is read as text by the vision model.")
+                    .changed();
+                ui.end_row();
             });
 
             section(ui, "Languages");
@@ -2922,6 +3159,157 @@ fn output_ext_for(name: &str) -> String {
     path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
 }
 
+/// Translates the text inside a picture and saves the copy next to it (`name-<code>.png`).
+/// The lines are found by the built-in OCR; the translation runs on the configured model.
+fn translate_picture(path: &std::path::Path, cfg: &crate::config::Config, engine: &crate::engine::Engine) -> Result<(Vec<u8>, String), String> {
+    log::info!("picture: start {}", path.display());
+    if is_pdf(path) {
+        return translate_picture_pdf(path, cfg, engine);
+    }
+    let img = image::open(path).map_err(|e| e.to_string())?.to_rgb8();
+    translate_picture_image(img, cfg, engine)
+}
+
+/// A scanned PDF: each page picture is translated in place; the pages go back into a PDF.
+/// A page without text is kept as it is.
+fn translate_picture_pdf(path: &std::path::Path, cfg: &crate::config::Config, engine: &crate::engine::Engine) -> Result<(Vec<u8>, String), String> {
+    let pages = crate::docs::pdf_page_images(path).map_err(|e| format!("{e:#}"))?;
+    if pages.is_empty() {
+        return Err("no pictures found in the PDF".into());
+    }
+    let mut out = Vec::new();
+    let mut tgt = String::new();
+    for (i, (bytes, _mime)) in pages.iter().enumerate() {
+        log::info!("picture pdf: page {} of {}", i + 1, pages.len());
+        let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?.to_rgb8();
+        match translate_picture_image(img.clone(), cfg, engine) {
+            Ok((png, t)) => {
+                tgt = t;
+                out.push(png);
+            }
+            Err(e) if e.contains("no text found") => {
+                let mut png = Vec::new();
+                image::DynamicImage::ImageRgb8(img)
+                    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                    .map_err(|e| e.to_string())?;
+                out.push(png);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if tgt.is_empty() {
+        tgt = lang::smart_target("", &cfg.primary_lang, &cfg.secondary_lang);
+    }
+    Ok((build_pdf(&out)?, tgt))
+}
+
+/// Puts each page picture (PNG) on one PDF page of its own size, in order.
+fn build_pdf(pages: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+    use lopdf::{Dictionary, Document, Object, Stream};
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let mut kids = Vec::new();
+    for png in pages {
+        let img = image::load_from_memory(png).map_err(|e| e.to_string())?.to_rgb8();
+        let (w, h) = img.dimensions();
+        let mut idict = Dictionary::new();
+        idict.set("Type", Object::Name(b"XObject".to_vec()));
+        idict.set("Subtype", Object::Name(b"Image".to_vec()));
+        idict.set("Width", i64::from(w));
+        idict.set("Height", i64::from(h));
+        idict.set("ColorSpace", Object::Name(b"DeviceRGB".to_vec()));
+        idict.set("BitsPerComponent", 8i64);
+        let mut image_stream = Stream::new(idict, img.into_raw());
+        image_stream.compress().map_err(|e| e.to_string())?;
+        let image_id = doc.add_object(image_stream);
+        let content = format!("q {w} 0 0 {h} 0 0 cm /Im0 Do Q");
+        let content_id = doc.add_object(Stream::new(Dictionary::new(), content.into_bytes()));
+        let mut xobjects = Dictionary::new();
+        xobjects.set("Im0", Object::Reference(image_id));
+        let mut resources = Dictionary::new();
+        resources.set("XObject", Object::Dictionary(xobjects));
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(pages_id));
+        page.set(
+            "MediaBox",
+            Object::Array(vec![Object::Integer(0), Object::Integer(0), Object::Integer(i64::from(w)), Object::Integer(i64::from(h))]),
+        );
+        page.set("Resources", Object::Dictionary(resources));
+        page.set("Contents", Object::Reference(content_id));
+        kids.push(Object::Reference(doc.add_object(page)));
+    }
+    let count = kids.len() as i64;
+    let mut tree = Dictionary::new();
+    tree.set("Type", Object::Name(b"Pages".to_vec()));
+    tree.set("Kids", Object::Array(kids));
+    tree.set("Count", count);
+    doc.objects.insert(pages_id, Object::Dictionary(tree));
+    let mut catalog = Dictionary::new();
+    catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+    catalog.set("Pages", Object::Reference(pages_id));
+    let catalog_id = doc.add_object(catalog);
+    doc.trailer.set("Root", Object::Reference(catalog_id));
+    let mut out = Vec::new();
+    doc.save_to(&mut out).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// Translates the text in one picture; the picture keeps its layout. Returns PNG bytes and the target code.
+fn translate_picture_image(img: image::RgbImage, cfg: &crate::config::Config, engine: &crate::engine::Engine) -> Result<(Vec<u8>, String), String> {
+    log::info!("picture: loaded {}x{}", img.width(), img.height());
+    let lines = crate::ocr::read_lines(&img).map_err(|e| format!("{e:#}"))?;
+    log::info!("picture: {} lines read", lines.len());
+    if lines.is_empty() {
+        return Err("no text found in the picture".into());
+    }
+    let (base, key, model) = match cfg.backend {
+        Backend::Api => (cfg.api_url.clone(), cfg.api_key.clone(), cfg.api_model.clone()),
+        Backend::Local => {
+            engine.ensure_running(cfg).map_err(|e| e.to_string())?;
+            (Engine::base_url(cfg), String::new(), cfg.local_model.clone())
+        }
+    };
+    let codes: Vec<String> = lang::all().into_iter().map(|l| l.0).collect();
+    let code_refs: Vec<&str> = codes.iter().map(String::as_str).collect();
+    let joined: String = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+    let src = llm::detect_language(&base, &key, &model, &joined, &code_refs).unwrap_or_default();
+    let tgt = lang::smart_target(&src, &cfg.primary_lang, &cfg.secondary_lang);
+    log::info!("picture: source {src:?}, target {tgt}");
+    let src_name = if src.is_empty() { "the source language".to_string() } else { lang::name(&src).to_string() };
+    let template = llm::Request {
+        base_url: base,
+        api_key: key,
+        model,
+        system: cfg.system_prompt.replace("{source}", &src_name).replace("{target}", &lang::name(&tgt)),
+        user: String::new(),
+        temperature: cfg.temperature,
+    };
+    let translate = |numbered: &str| -> anyhow::Result<String> {
+        let (tx, rx) = channel::<LlmEvent>();
+        llm::translate_chunks(template.clone(), numbered, tx, Arc::new(AtomicBool::new(false)), || {});
+        let mut out = String::new();
+        for ev in rx.try_iter() {
+            match ev {
+                LlmEvent::Token(t) => out.push_str(&t),
+                LlmEvent::Error(e) => {
+                    log::error!("picture: translation failed: {e}");
+                    anyhow::bail!(e)
+                }
+                _ => {}
+            }
+        }
+        log::info!("picture: translated {} characters", out.len());
+        Ok(out)
+    };
+    let out = crate::imgtrans::translate_image(&img, lines, translate).map_err(|e| format!("{e:#}"))?;
+    log::info!("picture: rendered");
+    let mut png = Vec::new();
+    out.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    log::info!("picture: encoded {} bytes", png.len());
+    Ok((png, tgt))
+}
+
 /// Reads a dropped file: images through the vision model (OCR), everything else by `docs`.
 fn read_document(path: &std::path::Path, cfg: &crate::config::Config, engine: &crate::engine::Engine) -> Result<String, String> {
     let result = read_document_inner(path, cfg, engine).map_err(|e| {
@@ -3134,6 +3522,13 @@ struct QueuedDoc {
     output: String,
     /// Language code the result was translated into (for the file name).
     target: String,
+    /// Keep-picture mode: the item is a picture, translated by Translate into `picture` (PNG, or PDF for a scan).
+    picture_mode: bool,
+    picture: Option<Vec<u8>>,
+    /// Not read yet (a picture or a scanned PDF): read, with OCR, only when Translate runs on it.
+    needs_read: bool,
+    /// Translate was asked while the read was running: translate as soon as the read is done.
+    translate_after_read: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -3149,12 +3544,19 @@ enum DocStatus {
 impl QueuedDoc {
     /// Waiting to be translated by "Translate all".
     fn is_pending(&self) -> bool {
-        matches!(self.status, DocStatus::Ready | DocStatus::TranslateFailed(_))
+        matches!(self.status, DocStatus::Ready)
     }
     /// Can be translated with its own button right now.
     fn can_translate(&self) -> bool {
         matches!(self.status, DocStatus::Ready | DocStatus::TranslateFailed(_) | DocStatus::Done)
     }
+}
+
+/// A keep-picture queue item's pictures: as dropped, and translated once Translate has run.
+#[derive(Clone)]
+struct PicTex {
+    src: egui::TextureHandle,
+    out: Option<egui::TextureHandle>,
 }
 
 /// What a row of the document queue was asked to do.
@@ -3180,6 +3582,26 @@ fn translated_file_name(stem: &str, target: &str) -> String {
 }
 
 /// Asks where to save a translation and writes it as a text file.
+/// Save a translated picture as PNG. The name is `<name>-<LANG>.png`, as for pictures in the folder.
+fn save_picture(source: &std::path::Path, png: &[u8], target: &str) -> Result<(), String> {
+    let stem = source
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "picture".into());
+    // A translated picture is PNG; a translated scanned PDF is PDF.
+    let ext = if is_pdf(source) { "pdf" } else { "png" };
+    let mut dialog = rfd::FileDialog::new()
+        .set_file_name(format!("{stem}-{target}.{ext}"))
+        .add_filter(ext.to_uppercase(), &[ext]);
+    if let Some(dir) = source.parent().filter(|d| d.is_dir()) {
+        dialog = dialog.set_directory(dir);
+    }
+    let Some(path) = dialog.save_file() else {
+        return Ok(());
+    };
+    std::fs::write(&path, png).map_err(|e| format!("Cannot save {}: {e}", path.display()))
+}
+
 /// Save one translation. The dialog starts in the folder the source document came from.
 /// The file name is `<name>.translated_<LANG>.txt`, e.g. `contract.translated_DE.txt`.
 fn save_translation(source: &std::path::Path, text: &str, target: &str) -> Result<(), String> {
@@ -3205,7 +3627,7 @@ impl TxyneApp {
         let done: Vec<(std::path::PathBuf, String, String)> = self
             .queue
             .iter()
-            .filter(|d| d.status == DocStatus::Done)
+            .filter(|d| d.status == DocStatus::Done && d.picture.is_none())
             .map(|d| (d.source.clone(), d.output.clone(), d.target.clone()))
             .collect();
         let Some((first, _, _)) = done.first() else { return };

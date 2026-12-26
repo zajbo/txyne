@@ -1,6 +1,6 @@
 [package]
 name = "txyne"
-version = "0.5.0"
+version = "0.7.0"
 edition = "2024"
 license = "MIT"
 description = "Txyne – InterGalactic Multi-Purpose-Entity Know-It-All: a lightweight helper powered by local LLMs (translation, voice input)"
@@ -10,6 +10,8 @@ name = "txyne"
 path = "src/main.rs"
 
 [dependencies]
+ab_glyph = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 anyhow = "1.0.105"
 arboard = "3.7.0"
 cpal = "0.18.2"
@@ -50,7 +52,6 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
 
 # Linux build is only for development / UI screenshots.
 [target.'cfg(target_os = "linux")'.dependencies]
