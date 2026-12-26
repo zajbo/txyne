@@ -94,9 +94,19 @@ pub fn render(img: &RgbImage, items: &[(Line, String)]) -> RgbImage {
     // 2) Write the translation. Each line takes its size from its own box; the width it may
     // use runs to the next line on the same row (or the picture edge), and only then is the
     // text made smaller.
+    // Where each text may go: its box, widened to the room the line really has.
+    struct Fit {
+        font: FontRef<'static>,
+        box_h: f32,
+        box_w: f32,
+        centred: bool,
+        anchor_x: f32,
+        size: f32,
+    }
+    let mut fits: Vec<Fit> = Vec::with_capacity(items.len());
     for (idx, (line, text)) in items.iter().enumerate() {
         let [x0, y0, x1, y1] = clamp_box(line.bbox, w, h);
-        let (ink, density) = styles[idx];
+        let (_, density) = styles[idx];
         let bg = bgs[idx];
         let font = FontRef::try_from_slice(if density > BOLD_DENSITY { FONT_BOLD } else { FONT_REGULAR })
             .expect("bundled font is valid");
@@ -119,13 +129,51 @@ pub fn render(img: &RgbImage, items: &[(Line, String)]) -> RgbImage {
         while size > 9.0 && text_width(&font, size, text) > box_w {
             size -= 0.5;
         }
-        let tw = text_width(&font, size, text);
-        let start_x = if centred { anchor_x as f32 - tw / 2.0 } else { x0 as f32 };
-        let scaled = font.as_scaled(PxScale::from(size));
+        fits.push(Fit { font, box_h, box_w, centred, anchor_x: anchor_x as f32, size });
+    }
+    // Lines of one paragraph share one size: the smallest that fits any of them.
+    let boxes: Vec<[u32; 4]> = items.iter().map(|(l, _)| clamp_box(l.bbox, w, h)).collect();
+    let mut group: Vec<usize> = (0..items.len()).collect();
+    fn root(g: &mut [usize], mut i: usize) -> usize {
+        while g[i] != i {
+            i = g[i];
+        }
+        i
+    }
+    for i in 0..items.len() {
+        for j in (i + 1)..items.len() {
+            let (a, b) = (boxes[i], boxes[j]);
+            let (ha, hb) = ((a[3] - a[1]).max(1) as f32, (b[3] - b[1]).max(1) as f32);
+            let same_left = (a[0] as i64 - b[0] as i64).abs() <= 6;
+            let similar = (ha / hb).clamp(0.0, 10.0) >= 0.8 && (ha / hb) <= 1.25;
+            let (top, bottom) = if a[1] <= b[1] { (a, b) } else { (b, a) };
+            let gap = bottom[1] as i64 - top[3] as i64;
+            let near = gap >= -4 && (gap as f32) < 0.6 * ha.min(hb);
+            if same_left && similar && near {
+                let (ri, rj) = (root(&mut group, i), root(&mut group, j));
+                group[ri] = rj;
+            }
+        }
+    }
+    let mut min_size: Vec<f32> = fits.iter().map(|f| f.size).collect();
+    for i in 0..items.len() {
+        let r = root(&mut group, i);
+        if fits[i].size < min_size[r] {
+            min_size[r] = fits[i].size;
+        }
+    }
+    for (idx, (_, text)) in items.iter().enumerate() {
+        let f = &fits[idx];
+        let y0 = boxes[idx][1];
+        let size = min_size[root(&mut group, idx)].min(f.size);
+        let tw = text_width(&f.font, size, text);
+        let start_x = if f.centred { f.anchor_x - tw / 2.0 } else { boxes[idx][0] as f32 };
+        let scaled = f.font.as_scaled(PxScale::from(size));
         let ascent = scaled.ascent();
         let descent = scaled.descent();
-        let baseline = y0 as f32 + (box_h - (ascent - descent)) / 2.0 + ascent;
-        draw_text(&mut out, &font, size, start_x, baseline, text, ink);
+        let baseline = y0 as f32 + (f.box_h - (ascent - descent)) / 2.0 + ascent;
+        let ink = styles[idx].0;
+        draw_text(&mut out, &f.font, size, start_x, baseline, text, ink);
     }
     out
 }

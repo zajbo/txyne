@@ -1794,7 +1794,7 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
             }
             // Shown once every translation has finished.
             let any_done = self.queue.iter().any(|d| d.status == DocStatus::Done);
-            if !self.working() && any_done && ui.button(RichText::new("Save All").small()).on_hover_text("Save every finished translation into one folder").clicked() {
+            if !self.working() && any_done && ui.add(egui::Button::new("Save All").small()).on_hover_text("Save every finished translation into one folder").clicked() {
                 save_all = true;
             }
             if ui.add_enabled(!self.working(), egui::Button::new("Clear list").small()).clicked() {
