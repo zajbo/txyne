@@ -922,6 +922,15 @@ impl TxyneApp {
         }
     }
 
+    /// Placeholder of the right pane: the same wording for text, PDF and picture files.
+    fn pane_hint(&self) -> &'static str {
+        if self.working() || self.busy {
+            "Translating…"
+        } else {
+            "Press Translate. The translation appears here."
+        }
+    }
+
     /// The selected row when its translation is a file or a picture (not plain text).
     fn selected_result_row(&self) -> Option<&QueuedDoc> {
         self.selected
@@ -1549,6 +1558,8 @@ impl TxyneApp {
             ui.vertical(|ui| {
                 ui.set_width(pane_w);
                 egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).show(ui, |ui| {
+                    // The pane keeps its full height, so the same placeholder sits in the same place for every file type.
+                    ui.set_min_height(pane_h - 16.0);
                     egui::ScrollArea::vertical().id_salt("out").max_height(pane_h - 16.0).stick_to_bottom(self.busy).show(ui, |ui| {
                         if let Some(pt) = &pic {
                             match &pt.out {
@@ -1556,7 +1567,7 @@ impl TxyneApp {
                                     ui.add(egui::Image::new(out).max_size(egui::vec2(ui.available_width(), pane_h - 24.0)));
                                 }
                                 None => {
-                                    ui.label(RichText::new("Press Translate to make the translated picture.").weak());
+                                    ui.label(RichText::new(self.pane_hint()).weak());
                                 }
                             }
                             return;
@@ -1565,15 +1576,16 @@ impl TxyneApp {
                             crate::pdfview::show(ui, view, pane_w - 24.0);
                             return;
                         }
-                        if self.pdf_src.is_some() {
-                            ui.label(RichText::new("The translated PDF with its layout appears here when it is ready.").weak().small());
+                        if self.pdf_src.is_some() && self.output.is_empty() {
+                            ui.label(RichText::new(self.pane_hint()).weak());
+                            return;
                         }
                         if self.selected.and_then(|i| self.queue.get(i)).is_some_and(|d| d.kept.is_some()) {
                             ui.label(RichText::new("Translated in the file's own format. Save translation writes it.").weak().small());
                         }
                         let mut shown = self.output.as_str();
                         let te = egui::TextEdit::multiline(&mut shown)
-                            .hint_text("Translation")
+                            .hint_text(self.pane_hint())
                             .desired_width(f32::INFINITY)
                             .desired_rows(((pane_h - 20.0) / 18.0) as usize)
                             .frame(egui::Frame::NONE);
