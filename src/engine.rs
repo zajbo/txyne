@@ -279,21 +279,24 @@ pub fn latest_tag(v: EngineVariant) -> anyhow::Result<String> {
 }
 
 fn latest_asset(suffix: &str) -> anyhow::Result<(String, String)> {
+    // The newest release is not always uploaded for Windows yet, so the recent releases are checked in order.
     let mut resp = download::agent()
-        .get("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest")
+        .get("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10")
         .header("Accept", "application/vnd.github+json")
         .call()?;
-    let v: serde_json::Value = resp.body_mut().read_json()?;
-    let tag = v["tag_name"].as_str().unwrap_or_default().to_string();
-    let url = v["assets"]
-        .as_array()
-        .and_then(|a| {
+    let releases: Vec<serde_json::Value> = resp.body_mut().read_json()?;
+    for v in &releases {
+        let tag = v["tag_name"].as_str().unwrap_or_default().to_string();
+        let url = v["assets"].as_array().and_then(|a| {
             a.iter().find_map(|x| {
                 let n = x["name"].as_str()?;
                 (n.ends_with(suffix) && n.starts_with("llama-"))
                     .then(|| x["browser_download_url"].as_str().map(String::from))?
             })
-        })
-        .ok_or_else(|| anyhow::anyhow!("asset not found"))?;
-    Ok((tag, url))
+        });
+        if let Some(url) = url {
+            return Ok((tag, url));
+        }
+    }
+    anyhow::bail!("No Windows build found in the last {} llama.cpp releases, try again later", releases.len())
 }

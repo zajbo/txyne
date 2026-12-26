@@ -2770,66 +2770,6 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                 });
                 ui.end_row();
 
-                // BabelDOC (optional PDF layout)
-                let babel_ver = crate::babeldoc::installed_version();
-                ui.label("BabelDOC");
-                ui.label(RichText::new("PDF with layout (optional, a few hundred MB, runs with the translation model)").weak());
-                match &babel_ver {
-                    Some(v) => ui.label(format!("✔ installed {v}")),
-                    None => ui.colored_label(Color32::LIGHT_RED, "not installed"),
-                };
-                ui.horizontal(|ui| {
-                    match &self.babel_dl {
-                        Some(p) if !p.finished.load(Ordering::Relaxed) => {
-                            bar(ui, p.fraction(), 200.0, p.label());
-                        }
-                        _ => {
-                            if let Some(e) = self.babel_dl.as_ref().and_then(|p| p.error()) {
-                                err_label(ui, e);
-                            }
-                            let txt = if babel_ver.is_some() { "Reinstall" } else { "⬇ Install" };
-                            if ui.small_button(txt).on_hover_text("Downloads Python and BabelDOC into Txyne's data folder, once").clicked() {
-                                self.start_babel_install();
-                            }
-                            if babel_ver.is_some() && ui.small_button("Remove").clicked() {
-                                self.babel_confirm_remove = true;
-                            }
-                            if let Some(cur) = babel_ver.clone() {
-                                // Update: the newest release on PyPI. Rollback: the pinned, tested version.
-                                match &self.babel_check.res.clone() {
-                                    _ if self.babel_check.busy() => {
-                                        ui.spinner();
-                                    }
-                                    Some(Ok(latest)) if *latest != cur => {
-                                        if ui.small_button(format!("⬆ Update to {latest}")).on_hover_text("Installs the newest BabelDOC; the working one is kept if it fails").clicked() {
-                                            self.start_babel_switch(latest.clone());
-                                        }
-                                    }
-                                    Some(Ok(_)) => {
-                                        ui.label("✔ latest");
-                                    }
-                                    _ => {
-                                        if ui.small_button("Check").clicked() {
-                                            self.babel_check.start(&self.ctx, crate::babeldoc::latest_version);
-                                        }
-                                    }
-                                }
-                                // Rollback goes to the pinned version that Txyne was tested with.
-                                if cur != crate::babeldoc::BABELDOC_VERSION {
-                                    let pinned = crate::babeldoc::BABELDOC_VERSION.to_string();
-                                    if ui.small_button(format!("↩ Rollback to {pinned}")).on_hover_text("Goes back to the version Txyne was tested with").clicked() {
-                                        self.start_babel_switch(pinned);
-                                    }
-                                }
-                                if let Some(Err(e)) = &self.babel_check.res {
-                                    ui.label(RichText::new(e).weak().small());
-                                }
-                            }
-                        }
-                    }
-                });
-                ui.end_row();
-
                 let fixed: [(&str, &str, &str); 8] = [
                     ("ONNX Runtime", "Runs the speech model on CPU", "1.24.2"),
                     ("transcribe-rs", "Speech-to-text library (same as Handy)", "0.3"),
@@ -2848,6 +2788,65 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                     ui.end_row();
                 }
             });
+            section(ui, "Translate PDFs and keep their layout");
+            ui.label(RichText::new("Uses BabelDOC, a free add-on. With it, a translated PDF keeps its pictures, tables and columns. Without it, you get plain text. One download of a few hundred MB, runs on your computer.").weak().small());
+            ui.add_space(6.0);
+            let babel_ver = crate::babeldoc::installed_version();
+            match &babel_ver {
+                Some(v) => ui.label(format!("✔ installed {v}")),
+                None => ui.colored_label(Color32::LIGHT_RED, "not installed"),
+            };
+            ui.horizontal(|ui| {
+                match &self.babel_dl {
+                    Some(p) if !p.finished.load(Ordering::Relaxed) => {
+                        bar(ui, p.fraction(), 200.0, p.label());
+                    }
+                    _ => {
+                        if let Some(e) = self.babel_dl.as_ref().and_then(|p| p.error()) {
+                            err_label(ui, e);
+                        }
+                        let txt = if babel_ver.is_some() { "Reinstall" } else { "⬇ Install" };
+                        if ui.small_button(txt).on_hover_text("Downloads Python and BabelDOC into Txyne's data folder, once").clicked() {
+                            self.start_babel_install();
+                        }
+                        if babel_ver.is_some() && ui.small_button("Remove").clicked() {
+                            self.babel_confirm_remove = true;
+                        }
+                        if let Some(cur) = babel_ver.clone() {
+                            // Update: the newest release on PyPI. Rollback: the pinned, tested version.
+                            match &self.babel_check.res.clone() {
+                                _ if self.babel_check.busy() => {
+                                    ui.spinner();
+                                }
+                                Some(Ok(latest)) if *latest != cur => {
+                                    if ui.small_button(format!("⬆ Update to {latest}")).on_hover_text("Installs the newest BabelDOC; the working one is kept if it fails").clicked() {
+                                        self.start_babel_switch(latest.clone());
+                                    }
+                                }
+                                Some(Ok(_)) => {
+                                    ui.label("✔ latest");
+                                }
+                                _ => {
+                                    if ui.small_button("Check").clicked() {
+                                        self.babel_check.start(&self.ctx, crate::babeldoc::latest_version);
+                                    }
+                                }
+                            }
+                            // Rollback goes to the pinned version that Txyne was tested with.
+                            if cur != crate::babeldoc::BABELDOC_VERSION {
+                                let pinned = crate::babeldoc::BABELDOC_VERSION.to_string();
+                                if ui.small_button(format!("↩ Rollback to {pinned}")).on_hover_text("Goes back to the version Txyne was tested with").clicked() {
+                                    self.start_babel_switch(pinned);
+                                }
+                            }
+                            if let Some(Err(e)) = &self.babel_check.res {
+                                ui.label(RichText::new(e).weak().small());
+                            }
+                        }
+                    }
+                }
+            });
+
             if self.babel_confirm_remove {
                 ui.label(RichText::new("Delete BabelDOC from Txyne's data folder and its layout-model cache in your user profile (.cache\\babeldoc)? Txyne can download it again later.").small());
                 ui.horizontal(|ui| {
