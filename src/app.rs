@@ -3462,7 +3462,24 @@ fn translate_picture_image(img: image::RgbImage, cfg: &crate::config::Config, en
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
     }
-    let reply = crate::llm::read_image(&base, &key, &model, &prompt, &png, "image/png", timeout).map_err(|e| {
+    // The request runs on its own thread, so Stop takes effect while the model is still answering.
+    let (rx_base, rx_key, rx_model, rx_prompt) = (base.clone(), key.clone(), model.clone(), prompt.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::llm::read_image(&rx_base, &rx_key, &rx_model, &rx_prompt, &png, "image/png", timeout));
+    });
+    let answer = loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(r) => break r,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Cancelled".into());
+                }
+            }
+            Err(_) => return Err("The OCR/Vision Model did not answer.".into()),
+        }
+    };
+    let reply = answer.map_err(|e| {
         let s = format!("{e:#}");
         if s.contains("image input is not supported") {
             "The OCR/Vision Model cannot read pictures. Choose a vision model in Settings › OCR/Vision Model.".to_string()
