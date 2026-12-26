@@ -3693,8 +3693,9 @@ impl TxyneApp {
             } else {
                 std::fs::write(dir.join(translated_file_name(&stem, target)), text).map_err(|e| e.to_string())
             };
-            if result.is_err() {
-                failed.push(stem);
+            if let Err(e) = result {
+                log::error!("Save all: {stem}: {e}");
+                failed.push(format!("{stem} ({e})"));
             }
         }
         self.error = (!failed.is_empty()).then(|| format!("Cannot save: {}", failed.join(", ")));
