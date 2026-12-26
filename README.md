@@ -5,6 +5,7 @@
 # Txyne
 
 ### InterGalactic Multi-Purpose-Entity
+### like your Tchyne
 
 **Translates text, documents and pictures on your own PC. Nothing goes to the cloud.**
 
