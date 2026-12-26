@@ -3633,6 +3633,13 @@ fn ocr_endpoint(cfg: &crate::config::Config, engine: &crate::engine::Engine) -> 
             // A chosen vision model runs with its projector; otherwise the translation model runs as it is.
             let mut ocr_cfg = cfg.clone();
             let model = if chosen.is_empty() {
+                // Without a chosen vision model the translation model must carry its own projector.
+                if crate::models::mmproj_for(&cfg.local_model).is_none() {
+                    return Err(format!(
+                        "{} cannot read pictures: it has no vision projector. Choose a vision (VL) model in Settings › OCR/Vision Model.",
+                        cfg.local_model
+                    ));
+                }
                 cfg.local_model.clone()
             } else {
                 ocr_cfg.local_model = chosen.clone();
