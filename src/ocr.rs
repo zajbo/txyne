@@ -33,7 +33,7 @@ pub fn note() -> String {
     NOTE.lock().map(|s| s.clone()).unwrap_or_default()
 }
 
-fn set_note(s: &str) {
+pub fn set_note(s: &str) {
     if let Ok(mut n) = NOTE.lock() {
         *n = s.to_string();
     }

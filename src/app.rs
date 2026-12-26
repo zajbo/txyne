@@ -3444,41 +3444,73 @@ fn translate_picture_image(img: image::RgbImage, cfg: &crate::config::Config, en
     }
     let (base, key, model) = ocr_endpoint(cfg, engine)?;
     let tgt = lang::smart_target("", &cfg.primary_lang, &cfg.secondary_lang);
+    // A large picture is sent smaller: a vision model on a CPU needs minutes for every full-size page.
+    const VISION_MAX_SIDE: u32 = 1536;
+    let scale = (VISION_MAX_SIDE as f32 / img.width().max(img.height()) as f32).min(1.0);
+    let sent = if scale < 1.0 {
+        image::imageops::resize(&img, (img.width() as f32 * scale).round() as u32, (img.height() as f32 * scale).round() as u32, image::imageops::FilterType::Triangle)
+    } else {
+        img.clone()
+    };
     let mut listing = String::new();
     for (i, b) in boxes.iter().enumerate() {
-        listing.push_str(&format!("{}. x={} y={} w={} h={}\n", i + 1, b[0], b[1], b[2] - b[0], b[3] - b[1]));
+        listing.push_str(&format!(
+            "{}. x={} y={} w={} h={}\n",
+            i + 1,
+            (b[0] as f32 * scale).round() as u32,
+            (b[1] as f32 * scale).round() as u32,
+            ((b[2] - b[0]) as f32 * scale).round() as u32,
+            ((b[3] - b[1]) as f32 * scale).round() as u32
+        ));
     }
     let prompt = format!(
         "This picture ({}x{} pixels, origin at the top left) has {} numbered text areas:\n{}Read the text inside each area and translate it into {}. Translate sentences that run over several areas as one sentence. Answer with one line per area, exactly `number. translation`. If an area has no text (an icon, a line or a shape), answer `number. -`. Write nothing else.",
-        img.width(),
-        img.height(),
+        sent.width(),
+        sent.height(),
         boxes.len(),
         listing,
         lang::name(&tgt)
     );
     let timeout = std::time::Duration::from_secs(u64::from(cfg.image_timeout_s.max(30)));
     let mut png = Vec::new();
-    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    sent.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
     }
+    log::info!(
+        "picture: sending {} areas to the vision model {model} ({}x{} px, {} KB, timeout {} s)",
+        boxes.len(),
+        sent.width(),
+        sent.height(),
+        png.len() / 1024,
+        timeout.as_secs()
+    );
     // The request runs on its own thread, so Stop takes effect while the model is still answering.
+    // Meanwhile the row shows how long the model has been working, and the log gets a line every minute.
     let (rx_base, rx_key, rx_model, rx_prompt) = (base.clone(), key.clone(), model.clone(), prompt.clone());
     let (tx, rx) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
     std::thread::spawn(move || {
         let _ = tx.send(crate::llm::read_image(&rx_base, &rx_key, &rx_model, &rx_prompt, &png, "image/png", timeout));
     });
     let answer = loop {
-        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+        match rx.recv_timeout(std::time::Duration::from_secs(1)) {
             Ok(r) => break r,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if cancel.load(Ordering::Relaxed) {
                     return Err("Cancelled".into());
                 }
+                let secs = started.elapsed().as_secs();
+                crate::ocr::set_note(&format!("Vision model reads and translates {} areas… {}:{:02}", boxes.len(), secs / 60, secs % 60));
+                if secs > 0 && secs % 60 == 0 {
+                    log::info!("picture: the vision model is still working after {} s", secs);
+                }
             }
             Err(_) => return Err("The OCR/Vision Model did not answer.".into()),
         }
     };
+    crate::ocr::set_note("");
+    log::info!("picture: the vision model answered after {:.0} s", started.elapsed().as_secs_f32());
     let reply = answer.map_err(|e| {
         let s = format!("{e:#}");
         if s.contains("image input is not supported") {
