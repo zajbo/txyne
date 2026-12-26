@@ -2760,6 +2760,35 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                 });
                 ui.end_row();
 
+                // BabelDOC (optional PDF layout)
+                let babel_ver = crate::babeldoc::installed_version();
+                ui.label("BabelDOC");
+                ui.label(RichText::new("PDF with layout (optional, a few hundred MB, runs with the translation model)").weak());
+                match &babel_ver {
+                    Some(v) => ui.label(format!("✔ installed {v}")),
+                    None => ui.colored_label(Color32::LIGHT_RED, "not installed"),
+                };
+                ui.horizontal(|ui| {
+                    match &self.babel_dl {
+                        Some(p) if !p.finished.load(Ordering::Relaxed) => {
+                            bar(ui, p.fraction(), 200.0, p.label());
+                        }
+                        _ => {
+                            if let Some(e) = self.babel_dl.as_ref().and_then(|p| p.error()) {
+                                err_label(ui, e);
+                            }
+                            let txt = if babel_ver.is_some() { "Reinstall" } else { "⬇ Install" };
+                            if ui.small_button(txt).on_hover_text("Downloads Python and BabelDOC into Txyne's data folder, once").clicked() {
+                                self.start_babel_install();
+                            }
+                            if babel_ver.is_some() && ui.small_button("Remove").clicked() {
+                                self.babel_confirm_remove = true;
+                            }
+                        }
+                    }
+                });
+                ui.end_row();
+
                 let fixed: [(&str, &str, &str); 8] = [
                     ("ONNX Runtime", "Runs the speech model on CPU", "1.24.2"),
                     ("transcribe-rs", "Speech-to-text library (same as Handy)", "0.3"),
@@ -2776,33 +2805,6 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                     ui.label(v);
                     ui.label(RichText::new(if v == "online" { "–" } else { "updates with the program" }).weak().small());
                     ui.end_row();
-                }
-            });
-            section(ui, "PDF with layout (BabelDOC)");
-            ui.label(RichText::new("Optional. Translates PDFs and keeps their layout. Downloads Python and BabelDOC into the program's data folder (a few hundred MB, once). Runs with the translation model you chose.").weak().small());
-            ui.add_space(6.0);
-            let babel_ver = crate::babeldoc::installed_version();
-            ui.horizontal(|ui| {
-                match &self.babel_dl {
-                    Some(p) if !p.finished.load(Ordering::Relaxed) => {
-                        bar(ui, p.fraction(), 260.0, p.label());
-                    }
-                    _ => {
-                        match &babel_ver {
-                            Some(v) => ui.label(format!("✔ installed (BabelDOC {v})")),
-                            None => ui.colored_label(Color32::LIGHT_RED, "not installed"),
-                        };
-                        if let Some(e) = self.babel_dl.as_ref().and_then(|p| p.error()) {
-                            err_label(ui, e);
-                        }
-                        let txt = if babel_ver.is_some() { "Reinstall" } else { "⬇ Install BabelDOC" };
-                        if ui.small_button(txt).clicked() {
-                            self.start_babel_install();
-                        }
-                        if babel_ver.is_some() && ui.small_button("Remove").clicked() {
-                            self.babel_confirm_remove = true;
-                        }
-                    }
                 }
             });
             if self.babel_confirm_remove {
@@ -2836,7 +2838,7 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                 ui.strong("How the text is read");
                 ui.end_row();
                 let rows: [(&str, &str); 9] = [
-                    ("PDF", "Text layer of the PDF (scanned pages need OCR, not supported yet)"),
+                    ("PDF", "Text layer of the PDF. With BabelDOC installed the layout is kept. Scanned pages: tick Keep formatting in translated pictures, or they are read by the vision model"),
                     ("DOCX", "Word document XML inside the file (paragraphs, tabs, line breaks)"),
                     ("ODT", "OpenDocument XML inside the file (paragraphs, headings, spaces)"),
                     ("EPUB", "Chapters in reading order, with markup removed"),
