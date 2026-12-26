@@ -207,6 +207,31 @@ fn plan_files(tree: &[(String, u64)]) -> anyhow::Result<Vec<(String, u64)>> {
     Ok(tree.iter().filter(|(p, _)| want.contains(p)).cloned().collect())
 }
 
+/// Whether the ONNX Runtime library is in place (needed by voice input and the built-in OCR).
+pub fn ort_present() -> bool {
+    ort_dll().exists()
+}
+
+/// Downloads ONNX Runtime when it is missing. Progress goes to `p`.
+pub fn ensure_ort(p: &Progress) -> anyhow::Result<()> {
+    if ort_dll().exists() {
+        return Ok(());
+    }
+    let name = format!("onnxruntime-win-x64-{ORT_VERSION}");
+    let url = format!("https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/{name}.zip");
+    p.set_label("Downloading ONNX Runtime…");
+    p.total.store(download::head_size(&url), Ordering::Relaxed);
+    p.done.store(0, Ordering::Relaxed);
+    let zip = voice_dir().join(format!("{name}.zip"));
+    download::download(&url, &zip, p, 0).map_err(|e| anyhow::anyhow!("ONNX Runtime could not be downloaded: {e:#}"))?;
+    download::extract_zip(&zip, &voice_dir(), Some("onnxruntime.dll"))?;
+    let _ = std::fs::remove_file(zip);
+    if !ort_dll().exists() {
+        anyhow::bail!("ONNX Runtime download did not contain {}", ort_dll().display());
+    }
+    Ok(())
+}
+
 /// Download ONNX Runtime DLL + the speech model `spec`. Worker thread.
 pub fn install(spec: String, p: Arc<Progress>) {
     let r = (|| -> anyhow::Result<()> {
@@ -215,19 +240,7 @@ pub fn install(spec: String, p: Arc<Progress>) {
         p.set_label(&format!("Resolving {repo}…"));
         let files = plan_files(&hf_tree(&repo, &rev)?)?;
         // 2) ONNX Runtime
-        if !ort_dll().exists() {
-            let name = format!("onnxruntime-win-x64-{ORT_VERSION}");
-            let url = format!(
-                "https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/{name}.zip"
-            );
-            p.set_label("Downloading ONNX Runtime…");
-            p.total.store(download::head_size(&url), Ordering::Relaxed);
-            p.done.store(0, Ordering::Relaxed);
-            let zip = voice_dir().join(format!("{name}.zip"));
-            download::download(&url, &zip, &p, 0)?;
-            download::extract_zip(&zip, &voice_dir(), Some("onnxruntime.dll"))?;
-            let _ = std::fs::remove_file(zip);
-        }
+        ensure_ort(&p)?;
         // 3) Model files
         let dir = model_dir(&spec);
         let mut urls: Vec<(String, String, u64)> = files

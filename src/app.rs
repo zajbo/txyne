@@ -1752,7 +1752,9 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                                     ui.label(RichText::new("Ready").weak().small());
                                 }
                                 DocStatus::Translating => {
-                                    ui.label(RichText::new("Translating…").weak().small());
+                                    let note = crate::ocr::note();
+                                    let label = if note.is_empty() { "Translating…".to_string() } else { note };
+                                    ui.label(RichText::new(label).weak().small());
                                     ui.spinner();
                                 }
                                 DocStatus::Done => {

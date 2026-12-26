@@ -35,8 +35,41 @@ struct Models {
 }
 
 static MODELS: OnceLock<Result<Models, String>> = OnceLock::new();
+static NOTE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// What the OCR is doing right now, shown on the row (for example a download of ONNX Runtime).
+pub fn note() -> String {
+    NOTE.lock().map(|s| s.clone()).unwrap_or_default()
+}
+
+fn set_note(s: &str) {
+    if let Ok(mut n) = NOTE.lock() {
+        *n = s.to_string();
+    }
+}
 
 fn models() -> anyhow::Result<&'static Models> {
+    if MODELS.get().is_none() && !crate::voice::ort_present() {
+        // A new user has no ONNX Runtime yet: fetch it first, with progress, instead of hanging on a missing library.
+        let p = crate::download::Progress::new("Downloading ONNX Runtime…");
+        set_note("Downloading ONNX Runtime…");
+        let watch = p.clone();
+        let poller = std::thread::spawn(move || {
+            use std::sync::atomic::Ordering;
+            while !watch.finished.load(Ordering::Relaxed) {
+                let (done, total) = (watch.done.load(Ordering::Relaxed), watch.total.load(Ordering::Relaxed));
+                if total > 0 {
+                    set_note(&format!("Downloading ONNX Runtime… {}%", done * 100 / total));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+        });
+        let r = crate::voice::ensure_ort(&p);
+        p.finished.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = poller.join();
+        set_note("");
+        r.map_err(|e| anyhow::anyhow!("The built-in OCR needs ONNX Runtime, and it is missing. {e:#}"))?;
+    }
     let r = MODELS.get_or_init(|| {
         crate::voice::init_ort().map_err(|e| e.to_string())?;
         let det = Session::builder()

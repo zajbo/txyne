@@ -234,7 +234,7 @@ fn same_text(a: &str, b: &str) -> bool {
 }
 
 /// Ink density above which a line is drawn in the bold face.
-const BOLD_DENSITY: f32 = 0.28;
+const BOLD_DENSITY: f32 = 0.24;
 
 fn clamp_box(b: [f32; 4], w: u32, h: u32) -> [u32; 4] {
     let x0 = b[0].max(0.0).min((w - 1) as f32) as u32;
