@@ -99,6 +99,28 @@ fn run_python(args: &[&str], log: &Path) -> Result<()> {
     bail!("{} failed:\n{}", args.join(" "), tail(log));
 }
 
+/// The newest progress line of BabelDOC's log (a line with a percentage, else the last line), for the status.
+fn last_progress(log: &Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(log) else { return String::new() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    // Only the end of the log: it grows while the PDF is translated.
+    let from = len.saturating_sub(8192);
+    if f.seek(SeekFrom::Start(from)).is_err() {
+        return String::new();
+    }
+    let mut buf = String::new();
+    if f.read_to_string(&mut buf).is_err() {
+        return String::new();
+    }
+    let lines: Vec<&str> = buf.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let pick = lines.iter().rev().find(|l| l.contains('%')).or(lines.last());
+    match pick {
+        Some(l) => format!(" · {}", l.chars().take(100).collect::<String>()),
+        None => String::new(),
+    }
+}
+
 fn tail(path: &Path) -> String {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let lines: Vec<&str> = text.lines().collect();
@@ -333,7 +355,12 @@ pub fn translate(
             let _ = std::fs::remove_dir_all(&work);
             bail!("Cancelled");
         }
-        status(&format!("Translating PDF with layout (BabelDOC), {} s…", started.elapsed().as_secs()));
+        let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        status(&format!(
+            "Translating {name} with layout (BabelDOC), {} s{}",
+            started.elapsed().as_secs(),
+            last_progress(&log)
+        ));
         std::thread::sleep(Duration::from_millis(500));
     };
 

@@ -112,7 +112,8 @@ pub struct TxyneApp {
     /// Translated PDF from "Save with format", shown on the right.
     pdf_out: Option<crate::pdfview::PdfView>,
     /// Source file that `pdf_out` belongs to.
-    pdf_out_src: Option<std::path::PathBuf>,
+    /// Translated PDF that the right pane shows: the selected row's `kept` file.
+    pdf_out_path: Option<std::path::PathBuf>,
     /// (source, target) of a PDF "Save with format" that is running.
     keep_pending: Option<(std::path::PathBuf, std::path::PathBuf)>,
     /// The file that Translate made: (source, translated file in a temp folder). Save copies it.
@@ -282,7 +283,7 @@ impl TxyneApp {
             keep_rx: None,
             pdf_src: None,
             pdf_out: None,
-            pdf_out_src: None,
+            pdf_out_path: None,
             keep_pending: None,
             keep_item_id: None,
             keep_phase: Arc::new(Mutex::new(String::new())),
@@ -719,7 +720,7 @@ impl TxyneApp {
 
     /// Shows a queue item: its text in the input pane and its translation (if any) in the output pane.
     fn select_queue_item(&mut self, i: usize) {
-        if self.busy || i >= self.queue.len() {
+        if self.working() || i >= self.queue.len() {
             return;
         }
         let d = &self.queue[i];
@@ -728,23 +729,13 @@ impl TxyneApp {
         self.doc_name = Some(d.name.clone());
         self.error = None;
         self.selected = Some(i);
-        // A translated PDF of this row shows on the right; other rows show none.
-        match d.kept.as_ref().filter(|k| is_pdf(k)) {
-            Some(k) => {
-                self.pdf_out = Some(crate::pdfview::start(k, &self.ctx));
-                self.pdf_out_src = Some(d.source.clone());
-            }
-            None => {
-                self.pdf_out = None;
-                self.pdf_out_src = None;
-            }
-        }
+
         self.output_ext = output_ext_for(&d.name);
     }
 
     /// Translates queue item `i` by handing its text to the normal translation pipeline.
     fn start_queue_item(&mut self, i: usize) {
-        if self.busy || i >= self.queue.len() {
+        if self.working() || i >= self.queue.len() {
             return;
         }
         let ctx = self.ctx.clone();
@@ -782,11 +773,16 @@ impl TxyneApp {
 
     /// "Translate all": starts the next waiting item, once nothing else is being read or translated.
     /// A failed item is shown with its error, and the next one goes on.
+    /// A translation or a file-format job is running.
+    fn working(&self) -> bool {
+        self.busy || self.keep_rx.is_some()
+    }
+
     fn advance_queue(&mut self) {
         if !self.queue_auto {
             return;
         }
-        if self.busy || self.queue.iter().any(|d| matches!(d.status, DocStatus::Reading | DocStatus::Translating)) {
+        if self.working() || self.queue.iter().any(|d| matches!(d.status, DocStatus::Reading | DocStatus::Translating)) {
             return;
         }
         match self.queue.iter().position(|d| d.is_pending()) {
@@ -1136,8 +1132,9 @@ impl TxyneApp {
                         let dir = std::env::temp_dir().join(format!("txyne-picture-out-{stamp}"));
                         let dst = dir.join(format!("{stem}-{tgt}.pdf"));
                         if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&dst, &bytes).is_ok() {
-                            self.pdf_out = Some(crate::pdfview::start(&dst, &ctx));
-                            self.pdf_out_src = Some(src);
+                            if let Some(d) = self.queue.iter_mut().find(|d| d.id == id) {
+                                d.kept = Some(dst);
+                            }
                         }
                     }
                 }
@@ -1159,13 +1156,9 @@ impl TxyneApp {
                     log::info!("Translation file written: {name}");
                     self.keep_status = Some(format!("Translated {name}"));
                     self.error = None;
-                    if let (Some(id), Some((src, dst))) = (item, pending) {
+                    if let (Some(id), Some((_src, dst))) = (item, pending) {
                         // A removed row (Remove or Clear during the run) drops its result.
                         if let Some(i) = self.queue.iter().position(|d| d.id == id) {
-                            if is_pdf(&dst) {
-                                self.pdf_out = Some(crate::pdfview::start(&dst, &self.ctx));
-                                self.pdf_out_src = Some(src);
-                            }
                             self.queue[i].kept = Some(dst);
                             self.queue[i].status = DocStatus::Done;
                         }
@@ -1403,7 +1396,7 @@ impl TxyneApp {
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // With several files listed, "Clear list" is the way to empty them.
-                        let can_clear = self.queue.len() <= 1 && !self.busy;
+                        let can_clear = self.queue.len() <= 1 && !self.working();
                         if ui.add_enabled(can_clear, egui::Button::new("Clear")).clicked() {
                             self.queue.clear();
                             self.queue_auto = false;
@@ -1459,7 +1452,7 @@ impl TxyneApp {
                             return;
                         }
                         if self.pdf_src.is_some() {
-                            ui.label(RichText::new("The translated PDF with its layout appears here after Save with format. Below is the plain text translation.").weak().small());
+                            ui.label(RichText::new("The translated PDF with its layout appears here when it is ready.").weak().small());
                         }
                         if self.selected.and_then(|i| self.queue.get(i)).is_some_and(|d| d.kept.is_some()) {
                             ui.label(RichText::new("Translated in the file's own format. Save translation writes it.").weak().small());
@@ -1543,10 +1536,13 @@ impl TxyneApp {
             Some(_) => {}
             None => self.pdf_src = None,
         }
-        let cur = self.pdf_src.as_ref().map(|v| v.path.clone());
-        if self.pdf_out_src != cur {
-            self.pdf_out = None;
-            self.pdf_out_src = None;
+        let want_out = shown
+            .and_then(|i| self.queue.get(i))
+            .and_then(|d| d.kept.clone())
+            .filter(|k| is_pdf(k));
+        if want_out != self.pdf_out_path {
+            self.pdf_out = want_out.as_ref().map(|k| crate::pdfview::start(k, ctx));
+            self.pdf_out_path = want_out;
         }
         if let Some(v) = self.pdf_src.as_mut() {
             crate::pdfview::poll(v, ctx);
@@ -1671,15 +1667,15 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("Files: {n}")).strong().small());
             let pending = self.queue.iter().any(|d| d.is_pending());
-            if ui.add_enabled(!self.busy && pending, egui::Button::new("▶ Translate all").small()).clicked() {
+            if ui.add_enabled(!self.working() && pending, egui::Button::new("▶ Translate all").small()).clicked() {
                 translate_all = true;
             }
             // Shown once every translation has finished.
             let any_done = self.queue.iter().any(|d| d.status == DocStatus::Done);
-            if !self.busy && any_done && ui.button(RichText::new("Save All").small()).on_hover_text("Save every finished translation into one folder").clicked() {
+            if !self.working() && any_done && ui.button(RichText::new("Save All").small()).on_hover_text("Save every finished translation into one folder").clicked() {
                 save_all = true;
             }
-            if ui.add_enabled(!self.busy, egui::Button::new("Clear list").small()).clicked() {
+            if ui.add_enabled(!self.working(), egui::Button::new("Clear list").small()).clicked() {
                 clear = true;
             }
         });
@@ -1693,7 +1689,7 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                 for (i, d) in self.queue.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add_enabled(!self.busy, egui::Button::new("Remove").small()).on_hover_text("Remove from list").clicked() {
+                            if ui.add_enabled(!self.working(), egui::Button::new("Remove").small()).on_hover_text("Remove from list").clicked() {
                                 action = Some((i, QueueAction::Remove));
                             }
                             if d.picture.is_some() {
@@ -1708,7 +1704,7 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                                     action = Some((i, QueueAction::Copy));
                                 }
                             }
-                            if d.can_translate() && !self.busy && ui.small_button("Translate").clicked() {
+                            if d.can_translate() && !self.working() && ui.small_button("Translate").clicked() {
                                 action = Some((i, QueueAction::Translate));
                             }
                             match &d.status {
