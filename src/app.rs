@@ -1262,7 +1262,8 @@ impl TxyneApp {
             match result {
                 Ok(name) => {
                     log::info!("Translation file written: {name}");
-                    self.keep_status = Some(format!("Translated {name}"));
+                    // A file on a list row shows Done on the row; a single file without one gets the word here.
+                    self.keep_status = if item.is_some() { None } else { Some("Done".to_string()) };
                     self.error = None;
                     if let (Some(id), Some((_src, dst))) = (item, pending) {
                         // A removed row (Remove or Clear during the run) drops its result.
