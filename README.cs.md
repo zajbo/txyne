@@ -5,6 +5,7 @@
 # Txyne
 
 ### InterGalactic Multi-Purpose-Entity
+### jako tva Tchyne
 
 **Překládá text, dokumenty a obrázky přímo ve vašem počítači. Nic se neposílá do cloudu.**
 
