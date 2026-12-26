@@ -48,6 +48,34 @@ pub fn set_note(s: &str) {
     }
 }
 
+static CLOCK: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Starts the clock of the picture job on the row.
+pub fn start_clock() {
+    if let Ok(mut c) = CLOCK.lock() {
+        *c = Some(std::time::Instant::now());
+    }
+}
+
+/// Stops the clock and clears the note when the job ends.
+pub fn stop_clock() {
+    if let Ok(mut c) = CLOCK.lock() {
+        *c = None;
+    }
+    set_note("");
+}
+
+/// Time since `start_clock`, or None when no job is running.
+pub fn elapsed() -> Option<std::time::Duration> {
+    CLOCK.lock().ok().and_then(|c| c.map(|t| t.elapsed()))
+}
+
+/// `m:ss` for the row, for example `3:25`.
+pub fn clock_text(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
 fn models() -> anyhow::Result<&'static Models> {
     if MODELS.get().is_none() && !crate::voice::ort_present() {
         // A new user has no ONNX Runtime yet: fetch it first, with progress, instead of hanging on a missing library.

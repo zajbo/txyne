@@ -569,6 +569,7 @@ impl TxyneApp {
         let cfg = self.cfg.clone();
         let engine = self.engine.clone();
         std::thread::spawn(move || {
+            crate::ocr::start_clock();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| translate_picture(&path, &cfg, &engine, &cancel)))
                 .unwrap_or_else(|p| {
                     let msg = p
@@ -579,6 +580,7 @@ impl TxyneApp {
                     log::error!("picture: panic: {msg}");
                     Err(format!("internal error: {msg}"))
                 });
+            crate::ocr::stop_clock();
             if let Err(e) = &result {
                 log::error!("picture: failed: {e}");
             }
@@ -1861,7 +1863,11 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                                 }
                                 DocStatus::Translating => {
                                     let note = crate::ocr::note();
-                                    let label = if note.is_empty() { "Translating…".to_string() } else { note };
+                                    let base = if note.is_empty() { "Translating…".to_string() } else { note };
+                                    let label = match crate::ocr::elapsed() {
+                                        Some(d) => format!("{base} · {}", crate::ocr::clock_text(d)),
+                                        None => base,
+                                    };
                                     ui.label(RichText::new(label).weak().small());
                                     ui.spinner();
                                 }
@@ -3198,7 +3204,7 @@ impl eframe::App for TxyneApp {
             }
         }
         // Periodic refresh for status bar / keep-alive. While a picture waits for the model, one frame a second is enough.
-        let slow_wait = !crate::ocr::note().is_empty();
+        let slow_wait = !crate::ocr::note().is_empty() || crate::ocr::elapsed().is_some();
         ctx.request_repaint_after(Duration::from_secs(if slow_wait { 1 } else { 2 }));
     }
 
@@ -3474,7 +3480,7 @@ fn read_areas_with_vision(
         };
         let mut png = Vec::new();
         crop.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
-        crate::ocr::set_note(&format!("Vision model reads area {} of {n}…", i + 1));
+        crate::ocr::set_note(&format!("Reading {} of {n}", i + 1));
         let text = match crate::llm::read_image_limited(base, key, model, PROMPT, &png, "image/png", timeout, Some(96)) {
             Ok(t) => t.trim().to_string(),
             Err(e) if format!("{e:#}").contains("returned no text") => String::new(),
@@ -3569,6 +3575,7 @@ fn translate_picture_image(img: image::RgbImage, cfg: &crate::config::Config, en
         log::info!("picture: translated {} characters", out.len());
         Ok(out)
     };
+    crate::ocr::set_note("Translating");
     let out = crate::imgtrans::translate_image(&img, lines, translate).map_err(|e| format!("{e:#}"))?;
     crate::ocr::set_note("");
     log::info!("picture: rendered");
