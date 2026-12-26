@@ -20,41 +20,6 @@ pub struct Line {
     pub bbox: [f32; 4],
 }
 
-/// Reads the lines a vision model returned as JSON, for example
-/// `[{"text": "Total revenue", "box": [60, 134, 209, 153]}]`.
-/// The answer may sit inside a Markdown code fence. A box whose numbers are all at most 1.0
-/// is taken as fractions of the picture size, otherwise as pixels. Lines without text or
-/// with a box that is not four numbers are skipped.
-pub fn parse_boxes(answer: &str, width: u32, height: u32) -> Vec<Line> {
-    let Some(start) = answer.find('[') else { return Vec::new() };
-    let Some(end) = answer.rfind(']') else { return Vec::new() };
-    if end <= start {
-        return Vec::new();
-    }
-    let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&answer[start..=end]) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in items {
-        let text = item["text"].as_str().unwrap_or("").trim().to_string();
-        let Some(b) = item["box"].as_array().or(item["bbox"].as_array()) else { continue };
-        if text.is_empty() || b.len() != 4 {
-            continue;
-        }
-        let v: Vec<f32> = b.iter().filter_map(|n| n.as_f64().map(|f| f as f32)).collect();
-        if v.len() != 4 {
-            continue;
-        }
-        let fractions = v.iter().all(|n| *n <= 1.0);
-        let (sx, sy) = if fractions { (width as f32, height as f32) } else { (1.0, 1.0) };
-        let (x0, y0, x1, y1) = (v[0] * sx, v[1] * sy, v[2] * sx, v[3] * sy);
-        if x1 <= x0 || y1 <= y0 {
-            continue;
-        }
-        out.push(Line { text, bbox: [x0, y0, x1, y1] });
-    }
-    out
-}
 
 /// Erases the lines and writes each translation in its box. `items` pairs a line with its
 /// translation. Lines with an empty translation are left untouched.
@@ -98,7 +63,6 @@ pub fn render(img: &RgbImage, items: &[(Line, String)]) -> RgbImage {
     struct Fit {
         font: FontRef<'static>,
         box_h: f32,
-        box_w: f32,
         centred: bool,
         anchor_x: f32,
         size: f32,
@@ -129,7 +93,7 @@ pub fn render(img: &RgbImage, items: &[(Line, String)]) -> RgbImage {
         while size > 9.0 && text_width(&font, size, text) > box_w {
             size -= 0.5;
         }
-        fits.push(Fit { font, box_h, box_w, centred, anchor_x: anchor_x as f32, size });
+        fits.push(Fit { font, box_h, centred, anchor_x: anchor_x as f32, size });
     }
     // Lines of one paragraph share one size: the smallest that fits any of them.
     let boxes: Vec<[u32; 4]> = items.iter().map(|(l, _)| clamp_box(l.bbox, w, h)).collect();
@@ -178,27 +142,6 @@ pub fn render(img: &RgbImage, items: &[(Line, String)]) -> RgbImage {
     out
 }
 
-/// Full pipeline for one picture. `lines` are where the text is and what it says (from the
-/// bundled OCR or `parse_boxes`); `translate` turns one text into another. All lines go to
-/// `translate` in one numbered request, so the translation keeps the order of the lines.
-pub fn translate_image(
-    img: &RgbImage,
-    lines: Vec<Line>,
-    translate: impl Fn(&str) -> anyhow::Result<String>,
-) -> anyhow::Result<RgbImage> {
-    if lines.is_empty() {
-        anyhow::bail!("No text lines were found in the picture.");
-    }
-    let numbered: String = lines
-        .iter()
-        .enumerate()
-        .map(|(i, l)| format!("{}. {}\n", i + 1, l.text.replace('\n', " ")))
-        .collect();
-    let reply = translate(&numbered)?;
-    let texts = parse_numbered(&reply, lines.len());
-    let items: Vec<(Line, String)> = lines.into_iter().zip(texts).collect();
-    Ok(render(img, &items))
-}
 
 /// Reads a numbered answer (`1. text` on each line) back into one text per line, in order.
 /// Missing numbers give an empty text, which leaves that line untouched.
@@ -466,23 +409,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_pixel_and_fraction_boxes_in_a_fence() {
-        let answer = "```json\n[{\"text\": \"Total\", \"box\": [60, 134, 209, 153]}, {\"text\": \"Half\", \"box\": [0.5, 0.5, 1, 1]}, {\"text\": \"\", \"box\": [1, 2, 3, 4]}, {\"text\": \"bad\", \"box\": [1, 2]}]\n```";
-        let lines = parse_boxes(answer, 1000, 800);
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0].bbox, [60.0, 134.0, 209.0, 153.0]);
-        assert_eq!(lines[1].bbox, [500.0, 400.0, 1000.0, 800.0]);
-    }
-
-    #[test]
     fn numbered_answer_is_read_back_in_order() {
         let reply = "1. Ahoj\n2. Světe\n\n4. Konec";
         assert_eq!(parse_numbered(reply, 4), vec!["Ahoj", "Světe", "", "Konec"]);
-    }
-
-    #[test]
-    fn no_json_gives_no_lines() {
-        assert!(parse_boxes("no lines here", 100, 100).is_empty());
     }
 
     #[test]

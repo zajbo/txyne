@@ -3424,56 +3424,57 @@ fn translate_picture_image(img: image::RgbImage, cfg: &crate::config::Config, en
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
     }
-    let lines = crate::ocr::read_lines(&img).map_err(|e| format!("{e:#}"))?;
-    log::info!("picture: {} lines read", lines.len());
-    if lines.is_empty() {
+    // The built-in detector gives the positions only; the OCR/Vision Model reads and translates the picture.
+    let boxes = crate::ocr::find_boxes(&img).map_err(|e| format!("{e:#}"))?;
+    log::info!("picture: {} text areas found", boxes.len());
+    if boxes.is_empty() {
         return Err("no text found in the picture".into());
     }
-    let (base, key, model) = match cfg.backend {
-        Backend::Api => (cfg.api_url.clone(), cfg.api_key.clone(), cfg.api_model.clone()),
-        Backend::Local => {
-            engine.ensure_running(cfg).map_err(|e| e.to_string())?;
-            (Engine::base_url(cfg), String::new(), cfg.local_model.clone())
-        }
-    };
-    let codes: Vec<String> = lang::all().into_iter().map(|l| l.0).collect();
-    let code_refs: Vec<&str> = codes.iter().map(String::as_str).collect();
-    let joined: String = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
-    let src = llm::detect_language(&base, &key, &model, &joined, &code_refs).unwrap_or_default();
-    let tgt = lang::smart_target(&src, &cfg.primary_lang, &cfg.secondary_lang);
-    log::info!("picture: source {src:?}, target {tgt}");
-    let src_name = if src.is_empty() { "the source language".to_string() } else { lang::name(&src).to_string() };
-    let template = llm::Request {
-        base_url: base,
-        api_key: key,
-        model,
-        system: cfg.system_prompt.replace("{source}", &src_name).replace("{target}", &lang::name(&tgt)),
-        user: String::new(),
-        temperature: cfg.temperature,
-    };
-    let translate = |numbered: &str| -> anyhow::Result<String> {
-        let (tx, rx) = channel::<LlmEvent>();
-        llm::translate_chunks(template.clone(), numbered, tx, cancel.clone(), || {});
-        let mut out = String::new();
-        for ev in rx.try_iter() {
-            match ev {
-                LlmEvent::Token(t) => out.push_str(&t),
-                LlmEvent::Error(e) => {
-                    log::error!("picture: translation failed: {e}");
-                    anyhow::bail!(e)
-                }
-                _ => {}
-            }
-        }
-        log::info!("picture: translated {} characters", out.len());
-        Ok(out)
-    };
-    let out = crate::imgtrans::translate_image(&img, lines, translate).map_err(|e| format!("{e:#}"))?;
-    log::info!("picture: rendered");
+    let (base, key, model) = ocr_endpoint(cfg, engine)?;
+    let tgt = lang::smart_target("", &cfg.primary_lang, &cfg.secondary_lang);
+    let mut listing = String::new();
+    for (i, b) in boxes.iter().enumerate() {
+        listing.push_str(&format!("{}. x={} y={} w={} h={}\n", i + 1, b[0], b[1], b[2] - b[0], b[3] - b[1]));
+    }
+    let prompt = format!(
+        "This picture ({}x{} pixels, origin at the top left) has {} numbered text areas:\n{}Read the text inside each area and translate it into {}. Translate sentences that run over several areas as one sentence. Answer with one line per area, exactly `number. translation`. If an area has no text (an icon, a line or a shape), answer `number. -`. Write nothing else.",
+        img.width(),
+        img.height(),
+        boxes.len(),
+        listing,
+        lang::name(&tgt)
+    );
+    let timeout = std::time::Duration::from_secs(u64::from(cfg.image_timeout_s.max(30)));
     let mut png = Vec::new();
-    out.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
-    log::info!("picture: encoded {} bytes", png.len());
-    Ok((png, tgt))
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
+    let reply = crate::llm::read_image(&base, &key, &model, &prompt, &png, "image/png", timeout).map_err(|e| {
+        let s = format!("{e:#}");
+        if s.contains("image input is not supported") {
+            "The OCR/Vision Model cannot read pictures. Choose a vision model in Settings › OCR/Vision Model.".to_string()
+        } else {
+            s
+        }
+    })?;
+    log::info!("picture: read by {model}, {} characters back", reply.len());
+    let texts = crate::imgtrans::parse_numbered(&reply, boxes.len());
+    let items: Vec<(crate::imgtrans::Line, String)> = boxes
+        .iter()
+        .zip(texts)
+        .filter(|(_, t)| !t.trim().is_empty() && t.trim() != "-")
+        .map(|(b, t)| {
+            let bbox = [b[0] as f32, b[1] as f32, b[2] as f32, b[3] as f32];
+            (crate::imgtrans::Line { text: String::new(), bbox }, t.trim().to_string())
+        })
+        .collect();
+    log::info!("picture: {} areas to draw", items.len());
+    let out = crate::imgtrans::render(&img, &items);
+    let mut out_png = Vec::new();
+    out.write_to(&mut std::io::Cursor::new(&mut out_png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    log::info!("picture: rendered");
+    Ok((out_png, tgt))
 }
 
 /// Reads a dropped file: images through the vision model (OCR), everything else by `docs`.
