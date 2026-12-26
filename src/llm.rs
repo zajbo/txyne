@@ -323,13 +323,28 @@ pub fn read_image(
     mime: &str,
     timeout: Duration,
 ) -> anyhow::Result<String> {
+    read_image_limited(base_url, api_key, model, prompt, bytes, mime, timeout, None)
+}
+
+/// Like `read_image`, with an output limit and thinking switched off, for short answers such as one line of text.
+#[allow(clippy::too_many_arguments)]
+pub fn read_image_limited(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    prompt: &str,
+    bytes: &[u8],
+    mime: &str,
+    timeout: Duration,
+    max_tokens: Option<u32>,
+) -> anyhow::Result<String> {
     use base64::Engine as _;
     use std::io::Read as _;
     let data_url = format!(
         "data:{mime};base64,{}",
         base64::engine::general_purpose::STANDARD.encode(bytes)
     );
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "model": if model.is_empty() { "default" } else { model },
         "stream": false,
         "temperature": 0.0,
@@ -341,6 +356,10 @@ pub fn read_image(
             ],
         }],
     });
+    if let Some(n) = max_tokens {
+        body["max_tokens"] = serde_json::json!(n);
+        body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
+    }
     let ocr: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(Some(timeout))
@@ -376,6 +395,12 @@ pub fn read_image(
         .unwrap_or("")
         .trim()
         .to_string();
+    log::info!(
+        "image model {model}: {} characters back, {} tokens written, finish reason {}",
+        out.len(),
+        v["usage"]["completion_tokens"].as_u64().map(|n| n.to_string()).unwrap_or_else(|| "?".into()),
+        v["choices"][0]["finish_reason"].as_str().unwrap_or("?")
+    );
     if out.is_empty() {
         anyhow::bail!("The model returned no text for this image.");
     }

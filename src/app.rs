@@ -3437,14 +3437,97 @@ fn build_pdf(pages: &[Vec<u8>]) -> Result<Vec<u8>, String> {
 }
 
 /// Translates the text in one picture; the picture keeps its layout. Returns PNG bytes and the target code.
+/// The OCR/Vision Model reads the text of each detected area, one area at a time, with no translation.
+/// Returns the lines that have text. Fails when the model errors or the whole reading takes too long.
+fn read_areas_with_vision(
+    img: &image::RgbImage,
+    boxes: &[[u32; 4]],
+    base: &str,
+    key: &str,
+    model: &str,
+    cfg: &crate::config::Config,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Vec<crate::imgtrans::Line>, String> {
+    const PROMPT: &str = "Read the text in this image exactly as written, in its original language. Do not translate. Output only the text, nothing else. If there is no text, output nothing.";
+    let timeout = std::time::Duration::from_secs(u64::from(cfg.image_timeout_s.clamp(30, 300)));
+    let budget = std::time::Duration::from_secs(1200);
+    let started = std::time::Instant::now();
+    let n = boxes.len();
+    log::info!("picture: reading {n} areas with the vision model {model}");
+    let mut lines = Vec::new();
+    for (i, b) in boxes.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            crate::ocr::set_note("");
+            return Err("Cancelled".into());
+        }
+        if started.elapsed() > budget {
+            return Err(format!("the vision model took more than {} minutes", budget.as_secs() / 60));
+        }
+        let (w, h) = (b[2] - b[0], b[3] - b[1]);
+        let crop = image::imageops::crop_imm(img, b[0], b[1], w, h).to_image();
+        // A small line is enlarged: a vision model reads small text poorly.
+        let k = (48.0 / h.max(1) as f32).clamp(1.0, 4.0);
+        let crop = if k > 1.0 {
+            image::imageops::resize(&crop, (w as f32 * k).round() as u32, (h as f32 * k).round() as u32, image::imageops::FilterType::Triangle)
+        } else {
+            crop
+        };
+        let mut png = Vec::new();
+        crop.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
+        crate::ocr::set_note(&format!("Vision model reads area {} of {n}…", i + 1));
+        let text = match crate::llm::read_image_limited(base, key, model, PROMPT, &png, "image/png", timeout, Some(96)) {
+            Ok(t) => t.trim().to_string(),
+            Err(e) if format!("{e:#}").contains("returned no text") => String::new(),
+            Err(e) => {
+                let s = format!("{e:#}");
+                return Err(if s.contains("image input is not supported") {
+                    "The OCR/Vision Model cannot read pictures. Choose a vision model in Settings › OCR/Vision Model.".to_string()
+                } else {
+                    s
+                });
+            }
+        };
+        if i % 10 == 0 {
+            log::info!("picture: vision model read {} of {n} areas, {:.0} s so far", i + 1, started.elapsed().as_secs_f32());
+        }
+        if !text.is_empty() {
+            lines.push(crate::imgtrans::Line { text, bbox: [b[0] as f32, b[1] as f32, b[2] as f32, b[3] as f32] });
+        }
+    }
+    log::info!("picture: vision model finished {n} areas in {:.0} s, {} with text", started.elapsed().as_secs_f32(), lines.len());
+    crate::ocr::set_note("");
+    Ok(lines)
+}
+
 fn translate_picture_image(img: image::RgbImage, cfg: &crate::config::Config, engine: &crate::engine::Engine, cancel: &Arc<AtomicBool>) -> Result<(Vec<u8>, String), String> {
     log::info!("picture: loaded {}x{}", img.width(), img.height());
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
     }
-    let lines = crate::ocr::read_lines(&img).map_err(|e| format!("{e:#}"))?;
-    log::info!("picture: {} lines read", lines.len());
+    // The detector gives the positions; the OCR/Vision Model reads each area; if it fails or takes too long,
+    // the built-in reader reads the picture instead. The translation model translates the result.
+    let boxes = crate::ocr::find_boxes(&img).map_err(|e| format!("{e:#}"))?;
+    log::info!("picture: {} text areas found", boxes.len());
+    if boxes.is_empty() {
+        return Err("no text found in the picture".into());
+    }
+    let (vbase, vkey, vmodel) = ocr_endpoint(cfg, engine)?;
+    let lines = match read_areas_with_vision(&img, &boxes, &vbase, &vkey, &vmodel, cfg, cancel) {
+        Ok(lines) if !lines.is_empty() => lines,
+        Err(e) if e == "Cancelled" => return Err(e),
+        other => {
+            let why = match other {
+                Ok(_) => "the vision model found no text".to_string(),
+                Err(e) => e,
+            };
+            log::error!("picture: the vision model did not read the picture ({why}); the built-in reader is used");
+            crate::ocr::set_note("The vision model did not finish, the built-in reader was used");
+            crate::ocr::read_lines(&img).map_err(|e| format!("{e:#}"))?
+        }
+    };
+    log::info!("picture: {} lines to translate", lines.len());
     if lines.is_empty() {
+        crate::ocr::set_note("");
         return Err("no text found in the picture".into());
     }
     let (base, key, model) = match cfg.backend {
@@ -3487,6 +3570,7 @@ fn translate_picture_image(img: image::RgbImage, cfg: &crate::config::Config, en
         Ok(out)
     };
     let out = crate::imgtrans::translate_image(&img, lines, translate).map_err(|e| format!("{e:#}"))?;
+    crate::ocr::set_note("");
     log::info!("picture: rendered");
     let mut png = Vec::new();
     out.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;

@@ -42,7 +42,7 @@ pub fn note() -> String {
     NOTE.lock().map(|s| s.clone()).unwrap_or_default()
 }
 
-fn set_note(s: &str) {
+pub fn set_note(s: &str) {
     if let Ok(mut n) = NOTE.lock() {
         *n = s.to_string();
     }
@@ -88,6 +88,19 @@ fn models() -> anyhow::Result<&'static Models> {
         Ok(m) => Ok(m),
         Err(e) => anyhow::bail!("{e}"),
     }
+}
+
+/// Positions of the text areas of `img` as `[x0, y0, x1, y1]`, from the detector only (no reading).
+/// Areas cut by the picture edge are left out.
+pub fn find_boxes(img: &RgbImage) -> anyhow::Result<Vec<[u32; 4]>> {
+    let m = models()?;
+    let boxes = detect(m, img)?;
+    let mut kept: Vec<[u32; 4]> = boxes
+        .into_iter()
+        .filter(|b| !(b[0] <= 1 || b[1] <= 1 || b[2] + 1 >= img.width() || b[3] + 1 >= img.height()))
+        .collect();
+    kept.sort_by(|a, b| (a[1] / 10).cmp(&(b[1] / 10)).then(a[0].cmp(&b[0])));
+    Ok(kept)
 }
 
 /// Finds the lines of text in `img` and reads them, in reading order (top to bottom, left to right).
