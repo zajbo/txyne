@@ -1455,7 +1455,10 @@ impl TxyneApp {
                         self.pic_cancel.store(true, Ordering::Relaxed);
                         self.queue_auto = false;
                     }
-                    ui.spinner();
+                    // A spinner asks for a repaint every frame; while a picture waits for the model, one a second is enough.
+                    if crate::ocr::note().is_empty() {
+                        ui.spinner();
+                    }
                     ui.label(RichText::new(&self.phase).weak());
                 } else {
                     let b = egui::Button::new(RichText::new("Translate").strong())
@@ -1846,7 +1849,9 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                                     let ocr = crate::docs::is_image(&d.source);
                                     let label = if ocr { format!("Doing OCR… ({})", self.ocr_model_label()) } else { "Reading…".to_string() };
                                     ui.label(RichText::new(label).weak().small());
-                                    ui.spinner();
+                                    if crate::ocr::note().is_empty() {
+                                        ui.spinner();
+                                    }
                                 }
                                 DocStatus::ReadFailed(e) | DocStatus::TranslateFailed(e) => {
                                     err_label(ui, format!("⚠ {e}"));
@@ -3140,24 +3145,8 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
     }
 }
 
-/// Frames drawn so far; a heartbeat line in the log shows how many were drawn in the last minute.
-static FRAMES_DRAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static HEARTBEAT: std::sync::Mutex<Option<(std::time::Instant, u64)>> = std::sync::Mutex::new(None);
-
 impl eframe::App for TxyneApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if let Ok(mut beat) = HEARTBEAT.lock() {
-            let now = std::time::Instant::now();
-            let frames = FRAMES_DRAWN.load(Ordering::Relaxed);
-            match *beat {
-                None => *beat = Some((now, frames)),
-                Some((t, f0)) if now.duration_since(t).as_secs() >= 60 => {
-                    log::info!("heartbeat: {} frames drawn in the last {} s, working={}, busy={}", frames - f0, now.duration_since(t).as_secs(), self.working(), self.busy);
-                    *beat = Some((now, frames));
-                }
-                _ => {}
-            }
-        }
         self.handle_events();
         self.poll_translation();
         self.poll_misc();
@@ -3208,12 +3197,12 @@ impl eframe::App for TxyneApp {
                 self.focus_input = true;
             }
         }
-        // Periodic refresh for status bar / keep-alive.
-        ctx.request_repaint_after(Duration::from_secs(2));
+        // Periodic refresh for status bar / keep-alive. While a picture waits for the model, one frame a second is enough.
+        let slow_wait = !crate::ocr::note().is_empty();
+        ctx.request_repaint_after(Duration::from_secs(if slow_wait { 1 } else { 2 }));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        FRAMES_DRAWN.fetch_add(1, Ordering::Relaxed);
         let ctx = ui.ctx().clone();
         self.ui_preview(&ctx);
         // Files dropped on the window: one goes into the input field, several go into the queue.
@@ -3453,152 +3442,56 @@ fn translate_picture_image(img: image::RgbImage, cfg: &crate::config::Config, en
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
     }
-    // The built-in detector gives the positions only; the OCR/Vision Model reads and translates the picture.
-    let boxes = crate::ocr::find_boxes(&img).map_err(|e| format!("{e:#}"))?;
-    log::info!("picture: {} text areas found", boxes.len());
-    if boxes.is_empty() {
+    let lines = crate::ocr::read_lines(&img).map_err(|e| format!("{e:#}"))?;
+    log::info!("picture: {} lines read", lines.len());
+    if lines.is_empty() {
         return Err("no text found in the picture".into());
     }
-    let (base, key, model) = ocr_endpoint(cfg, engine)?;
-    let tgt = lang::smart_target("", &cfg.primary_lang, &cfg.secondary_lang);
-    let timeout = std::time::Duration::from_secs(u64::from(cfg.image_timeout_s.max(30)));
-    // The picture goes to the model in horizontal bands of about 700 px, so a slow answer loses one band, not the page.
-    const BAND: u32 = 700;
-    const MARGIN: u32 = 24;
-    let h = img.height();
-    let bands: Vec<(u32, u32)> = if h <= BAND + MARGIN {
-        vec![(0, h)]
-    } else {
-        (0..h.div_ceil(BAND)).map(|k| (k * BAND, ((k + 1) * BAND).min(h))).collect()
+    let (base, key, model) = match cfg.backend {
+        Backend::Api => (cfg.api_url.clone(), cfg.api_key.clone(), cfg.api_model.clone()),
+        Backend::Local => {
+            engine.ensure_running(cfg).map_err(|e| e.to_string())?;
+            (Engine::base_url(cfg), String::new(), cfg.local_model.clone())
+        }
     };
-    let mut answers: Vec<String> = vec![String::new(); boxes.len()];
-    let mut failed = 0usize;
-    let mut last_err = String::new();
-    for (k, (top, bottom)) in bands.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Cancelled".into());
-        }
-        // Areas whose middle lies in this band; the band is cut a little wider so their lines are whole.
-        let mine: Vec<usize> = (0..boxes.len())
-            .filter(|&i| {
-                let b = boxes[i];
-                let mid = (b[1] + b[3]) / 2;
-                mid >= *top && mid < *bottom
-            })
-            .collect();
-        if mine.is_empty() {
-            continue;
-        }
-        let crop_top = top.saturating_sub(MARGIN);
-        let crop_bottom = (bottom + MARGIN).min(h);
-        let band_img = image::imageops::crop_imm(&img, 0, crop_top, img.width(), crop_bottom - crop_top).to_image();
-        // A large band is sent smaller: a vision model on a CPU needs minutes for every full-size picture.
-        const VISION_MAX_SIDE: u32 = 1536;
-        let scale = (VISION_MAX_SIDE as f32 / band_img.width().max(band_img.height()) as f32).min(1.0);
-        let sent = if scale < 1.0 {
-            image::imageops::resize(&band_img, (band_img.width() as f32 * scale).round() as u32, (band_img.height() as f32 * scale).round() as u32, image::imageops::FilterType::Triangle)
-        } else {
-            band_img
-        };
-        let mut listing = String::new();
-        for &i in &mine {
-            let b = boxes[i];
-            listing.push_str(&format!(
-                "{}. x={} y={} w={} h={}\n",
-                i + 1,
-                (b[0] as f32 * scale).round() as u32,
-                ((b[1] - crop_top) as f32 * scale).round() as u32,
-                ((b[2] - b[0]) as f32 * scale).round() as u32,
-                ((b[3] - b[1]) as f32 * scale).round() as u32
-            ));
-        }
-        let prompt = format!(
-            "This picture ({}x{} pixels, origin at the top left) has {} numbered text areas:\n{}Read the text inside each area and translate it into {}. Translate sentences that run over several areas as one sentence. Answer with one line per area, exactly `number. translation`. If an area has no text (an icon, a line or a shape), answer `number. -`. Write nothing else.",
-            sent.width(),
-            sent.height(),
-            mine.len(),
-            listing,
-            lang::name(&tgt)
-        );
-        let mut png = Vec::new();
-        sent.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
-        let label = format!("band {} of {}", k + 1, bands.len());
-        log::info!("picture: sending {label} ({} areas) to the vision model {model} ({}x{} px, {} KB, timeout {} s)", mine.len(), sent.width(), sent.height(), png.len() / 1024, timeout.as_secs());
-        match vision_read(&base, &key, &model, &prompt, png, timeout, cancel, &label, mine.len()) {
-            Ok(reply) => {
-                let texts = crate::imgtrans::parse_numbered(&reply, boxes.len());
-                for &i in &mine {
-                    answers[i] = texts[i].clone();
+    let codes: Vec<String> = lang::all().into_iter().map(|l| l.0).collect();
+    let code_refs: Vec<&str> = codes.iter().map(String::as_str).collect();
+    let joined: String = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+    let src = llm::detect_language(&base, &key, &model, &joined, &code_refs).unwrap_or_default();
+    let tgt = lang::smart_target(&src, &cfg.primary_lang, &cfg.secondary_lang);
+    log::info!("picture: source {src:?}, target {tgt}");
+    let src_name = if src.is_empty() { "the source language".to_string() } else { lang::name(&src).to_string() };
+    let template = llm::Request {
+        base_url: base,
+        api_key: key,
+        model,
+        system: cfg.system_prompt.replace("{source}", &src_name).replace("{target}", &lang::name(&tgt)),
+        user: String::new(),
+        temperature: cfg.temperature,
+    };
+    let translate = |numbered: &str| -> anyhow::Result<String> {
+        let (tx, rx) = channel::<LlmEvent>();
+        llm::translate_chunks(template.clone(), numbered, tx, cancel.clone(), || {});
+        let mut out = String::new();
+        for ev in rx.try_iter() {
+            match ev {
+                LlmEvent::Token(t) => out.push_str(&t),
+                LlmEvent::Error(e) => {
+                    log::error!("picture: translation failed: {e}");
+                    anyhow::bail!(e)
                 }
-            }
-            Err(e) if e == "Cancelled" => return Err(e),
-            Err(e) => {
-                log::error!("picture: {label} failed, its areas keep the original text: {e}");
-                failed += 1;
-                last_err = e;
+                _ => {}
             }
         }
-    }
-    if failed == bands.len() {
-        return Err(last_err);
-    }
-    let items: Vec<(crate::imgtrans::Line, String)> = boxes
-        .iter()
-        .zip(answers)
-        .filter(|(_, t)| !t.trim().is_empty() && t.trim() != "-")
-        .map(|(b, t)| {
-            let bbox = [b[0] as f32, b[1] as f32, b[2] as f32, b[3] as f32];
-            (crate::imgtrans::Line { text: String::new(), bbox }, t.trim().to_string())
-        })
-        .collect();
-    log::info!("picture: {} areas to draw, {failed} of {} bands failed", items.len(), bands.len());
-    let out = crate::imgtrans::render(&img, &items);
-    let mut out_png = Vec::new();
-    out.write_to(&mut std::io::Cursor::new(&mut out_png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
+        log::info!("picture: translated {} characters", out.len());
+        Ok(out)
+    };
+    let out = crate::imgtrans::translate_image(&img, lines, translate).map_err(|e| format!("{e:#}"))?;
     log::info!("picture: rendered");
-    Ok((out_png, tgt))
-}
-
-/// One request to the vision model. It runs on its own thread, so Stop takes effect while the model answers;
-/// the row shows the elapsed time and the log gets a line every minute.
-#[allow(clippy::too_many_arguments)]
-fn vision_read(base: &str, key: &str, model: &str, prompt: &str, png: Vec<u8>, timeout: std::time::Duration, cancel: &Arc<AtomicBool>, label: &str, areas: usize) -> Result<String, String> {
-    let (rx_base, rx_key, rx_model, rx_prompt) = (base.to_string(), key.to_string(), model.to_string(), prompt.to_string());
-    let (tx, rx) = std::sync::mpsc::channel();
-    let started = std::time::Instant::now();
-    std::thread::spawn(move || {
-        let _ = tx.send(crate::llm::read_image(&rx_base, &rx_key, &rx_model, &rx_prompt, &png, "image/png", timeout));
-    });
-    let answer = loop {
-        match rx.recv_timeout(std::time::Duration::from_secs(1)) {
-            Ok(r) => break r,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if cancel.load(Ordering::Relaxed) {
-                    crate::ocr::set_note("");
-                    return Err("Cancelled".into());
-                }
-                let secs = started.elapsed().as_secs();
-                crate::ocr::set_note(&format!("Vision model reads and translates {areas} areas ({label})… {}:{:02}", secs / 60, secs % 60));
-                if secs > 0 && secs % 60 == 0 {
-                    log::info!("picture: {label}: the vision model is still working after {secs} s");
-                }
-            }
-            Err(_) => {
-                crate::ocr::set_note("");
-                return Err("The OCR/Vision Model did not answer.".into());
-            }
-        }
-    };
-    crate::ocr::set_note("");
-    log::info!("picture: {label}: the vision model answered after {:.0} s", started.elapsed().as_secs_f32());
-    answer.map_err(|e| {
-        let s = format!("{e:#}");
-        if s.contains("image input is not supported") {
-            "The OCR/Vision Model cannot read pictures. Choose a vision model in Settings › OCR/Vision Model.".to_string()
-        } else {
-            s
-        }
-    })
+    let mut png = Vec::new();
+    out.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    log::info!("picture: encoded {} bytes", png.len());
+    Ok((png, tgt))
 }
 
 /// Reads a dropped file: images through the vision model (OCR), everything else by `docs`.

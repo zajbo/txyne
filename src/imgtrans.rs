@@ -143,6 +143,28 @@ pub fn render(img: &RgbImage, items: &[(Line, String)]) -> RgbImage {
 }
 
 
+/// Full pipeline for one picture. `lines` are where the text is and what it says (from the
+/// bundled OCR or `parse_boxes`); `translate` turns one text into another. All lines go to
+/// `translate` in one numbered request, so the translation keeps the order of the lines.
+pub fn translate_image(
+    img: &RgbImage,
+    lines: Vec<Line>,
+    translate: impl Fn(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<RgbImage> {
+    if lines.is_empty() {
+        anyhow::bail!("No text lines were found in the picture.");
+    }
+    let numbered: String = lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| format!("{}. {}\n", i + 1, l.text.replace('\n', " ")))
+        .collect();
+    let reply = translate(&numbered)?;
+    let texts = parse_numbered(&reply, lines.len());
+    let items: Vec<(Line, String)> = lines.into_iter().zip(texts).collect();
+    Ok(render(img, &items))
+}
+
 /// Reads a numbered answer (`1. text` on each line) back into one text per line, in order.
 /// Missing numbers give an empty text, which leaves that line untouched.
 pub fn parse_numbered(reply: &str, count: usize) -> Vec<String> {
