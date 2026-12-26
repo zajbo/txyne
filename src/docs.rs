@@ -106,47 +106,43 @@ fn pdf_text(path: &Path) -> Result<String> {
     pdf_extract::extract_text(path).map_err(|e| anyhow::anyhow!("PDF could not be read: {e}"))
 }
 
-/// Pictures of a PDF in page order, for scanned pages with no text layer. Returns (bytes, MIME type).
-/// JPEG pictures are passed on unchanged; plain 8-bit RGB or grey pictures are re-encoded as PNG.
-/// Other encodings (CCITT fax, JPEG 2000, indexed colour, transparency masks) are skipped.
+/// One picture per PDF page, in page order, for scanned pages with no text layer. Returns (bytes, MIME type).
+/// All pictures of a page are placed at their position on the page and the page is composed as one PNG,
+/// so a page built from several strips stays one page of the original size. Pages without any picture are skipped.
+/// Pictures in other encodings (CCITT fax, JPEG 2000, indexed colour, transparency masks) are skipped too.
 /// Text drawn as vector shapes is not a picture, so it is not returned.
 pub fn pdf_page_images(path: &Path) -> Result<Vec<(Vec<u8>, &'static str)>> {
     let doc = lopdf::Document::load(path).with_context(|| format!("Cannot open {}", path.display()))?;
     let mut out = Vec::new();
     let mut skipped = 0usize;
     for (_, page_id) in doc.get_pages() {
-        for img in doc.get_page_images(page_id).unwrap_or_default() {
-            let filters = img.filters.clone().unwrap_or_default();
-            let size_ok = |n: usize| n as u64 <= MAX_IMAGE_BYTES;
-            if filters.len() == 1 && filters[0] == "DCTDecode" {
-                if size_ok(img.content.len()) {
-                    out.push((img.content.to_vec(), "image/jpeg"));
+        let pictures = doc.get_page_images(page_id).unwrap_or_default();
+        let mut encoded: Vec<(lopdf::ObjectId, image::RgbImage)> = Vec::new();
+        for img in &pictures {
+            match encode_picture(&doc, img) {
+                Some(bytes) => match image::load_from_memory(&bytes) {
+                    Ok(dyn_img) => encoded.push((img.id, dyn_img.to_rgb8())),
+                    Err(_) => skipped += 1,
+                },
+                None => skipped += 1,
+            }
+        }
+        if encoded.is_empty() {
+            continue;
+        }
+        match compose_page(&doc, page_id, &encoded) {
+            Some(page) => {
+                let mut png = Vec::new();
+                image::DynamicImage::ImageRgb8(page)
+                    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                    .context("PNG encoding failed")?;
+                if png.len() as u64 <= MAX_IMAGE_BYTES {
+                    out.push((png, "image/png"));
                 } else {
                     skipped += 1;
                 }
-                continue;
             }
-            let plain = filters.is_empty() || (filters.len() == 1 && filters[0] == "FlateDecode");
-            let channels = color_channels(&doc, img.origin_dict.get(b"ColorSpace").ok());
-            if !plain || channels == 0 || img.bits_per_component.unwrap_or(8) != 8 {
-                skipped += 1;
-                continue;
-            }
-            let pixels = doc
-                .get_object(img.id)
-                .and_then(|o| o.as_stream())
-                .and_then(|st| st.decompressed_content());
-            let (w, h) = (img.width.max(0) as u32, img.height.max(0) as u32);
-            match pixels {
-                Ok(data) if w > 0 && h > 0 && data.len() == (w as usize) * (h as usize) * channels => {
-                    let color = if channels == 3 { png::ColorType::Rgb } else { png::ColorType::Grayscale };
-                    match encode_png(w, h, color, &data) {
-                        Ok(png) if size_ok(png.len()) => out.push((png, "image/png")),
-                        _ => skipped += 1,
-                    }
-                }
-                _ => skipped += 1,
-            }
+            None => skipped += 1,
         }
     }
     if out.is_empty() {
@@ -155,6 +151,148 @@ pub fn pdf_page_images(path: &Path) -> Result<Vec<(Vec<u8>, &'static str)>> {
         );
     }
     Ok(out)
+}
+
+/// The picture as a JPEG or PNG file, or None when its encoding is not supported.
+fn encode_picture(doc: &lopdf::Document, img: &lopdf::xobject::PdfImage) -> Option<Vec<u8>> {
+    let filters = img.filters.clone().unwrap_or_default();
+    let size_ok = |n: usize| n as u64 <= MAX_IMAGE_BYTES;
+    if filters.len() == 1 && filters[0] == "DCTDecode" {
+        return (size_ok(img.content.len())).then(|| img.content.to_vec());
+    }
+    let plain = filters.is_empty() || (filters.len() == 1 && filters[0] == "FlateDecode");
+    let channels = color_channels(doc, img.origin_dict.get(b"ColorSpace").ok());
+    if !plain || channels == 0 || img.bits_per_component.unwrap_or(8) != 8 {
+        return None;
+    }
+    let data = doc
+        .get_object(img.id)
+        .and_then(|o| o.as_stream())
+        .and_then(|st| st.decompressed_content())
+        .ok()?;
+    let (w, h) = (img.width.max(0) as u32, img.height.max(0) as u32);
+    if w == 0 || h == 0 || data.len() != (w as usize) * (h as usize) * channels {
+        return None;
+    }
+    let color = if channels == 3 { png::ColorType::Rgb } else { png::ColorType::Grayscale };
+    let png = encode_png(w, h, color, &data).ok()?;
+    size_ok(png.len()).then_some(png)
+}
+
+fn resolve<'a>(doc: &'a lopdf::Document, o: &'a lopdf::Object) -> Option<&'a lopdf::Object> {
+    match o {
+        lopdf::Object::Reference(id) => doc.get_object(*id).ok(),
+        other => Some(other),
+    }
+}
+
+/// Places each picture of a page at its drawn position and returns the page as one picture.
+/// The scale keeps the resolution of the sharpest picture. Returns None when the page has no usable size.
+fn compose_page(doc: &lopdf::Document, page_id: lopdf::ObjectId, pictures: &[(lopdf::ObjectId, image::RgbImage)]) -> Option<image::RgbImage> {
+    use image::imageops::{self, FilterType};
+    // Page box (points), from the page's own MediaBox.
+    let mut mbox = [0f32, 0.0, 612.0, 792.0];
+    if let Ok(dict) = doc.get_object(page_id).and_then(|o| o.as_dict()) {
+        if let Some(arr) = dict.get(b"MediaBox").ok().and_then(|o| resolve(doc, o)).and_then(|o| o.as_array().ok()) {
+            let v: Vec<f32> = arr.iter().filter_map(|o| resolve(doc, o).and_then(|o| o.as_float().ok())).collect();
+            if v.len() == 4 && v[2] > v[0] && v[3] > v[1] {
+                mbox = [v[0], v[1], v[2], v[3]];
+            }
+        }
+    }
+    // Names of the page's picture resources.
+    let mut names: Vec<(String, lopdf::ObjectId)> = Vec::new();
+    if let Ok((Some(res), _)) = doc.get_page_resources(page_id) {
+        let xobjects = res.get(b"XObject").ok().and_then(|o| resolve(doc, o)).and_then(|o| o.as_dict().ok());
+        if let Some(xo) = xobjects {
+            for (name, val) in xo.iter() {
+                if let Ok(id) = val.as_reference() {
+                    names.push((String::from_utf8_lossy(name).into_owned(), id));
+                }
+            }
+        }
+    }
+    // Where each picture is drawn: the current transform (cm) at each `Do`, in points.
+    let mut placed: Vec<(lopdf::ObjectId, [f32; 4])> = Vec::new();
+    if let Ok(bytes) = doc.get_page_content(page_id) {
+        if let Ok(content) = lopdf::content::Content::decode(&bytes) {
+            let mut ctm = [1f32, 0.0, 0.0, 1.0, 0.0, 0.0];
+            let mut stack: Vec<[f32; 6]> = Vec::new();
+            for op in &content.operations {
+                match op.operator.as_str() {
+                    "q" => stack.push(ctm),
+                    "Q" => ctm = stack.pop().unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+                    "cm" if op.operands.len() == 6 => {
+                        let m: Vec<f32> = op.operands.iter().filter_map(|o| o.as_float().ok()).collect();
+                        if m.len() == 6 {
+                            let (a1, b1, c1, d1, e1, f1) = (m[0], m[1], m[2], m[3], m[4], m[5]);
+                            let (a2, b2, c2, d2, e2, f2) = (ctm[0], ctm[1], ctm[2], ctm[3], ctm[4], ctm[5]);
+                            ctm = [
+                                a1 * a2 + b1 * c2,
+                                a1 * b2 + b1 * d2,
+                                c1 * a2 + d1 * c2,
+                                c1 * b2 + d1 * d2,
+                                e1 * a2 + f1 * c2 + e2,
+                                e1 * b2 + f1 * d2 + f2,
+                            ];
+                        }
+                    }
+                    "Do" => {
+                        let Some(name) = op.operands.first().and_then(|o| o.as_name().ok()) else { continue };
+                        let name = String::from_utf8_lossy(name).into_owned();
+                        let Some(id) = names.iter().find(|(n, _)| *n == name).map(|(_, id)| *id) else { continue };
+                        let xs = [ctm[4], ctm[0] + ctm[4], ctm[2] + ctm[4], ctm[0] + ctm[2] + ctm[4]];
+                        let ys = [ctm[5], ctm[1] + ctm[5], ctm[3] + ctm[5], ctm[1] + ctm[3] + ctm[5]];
+                        let x0 = xs.iter().cloned().fold(f32::MAX, f32::min);
+                        let x1 = xs.iter().cloned().fold(f32::MIN, f32::max);
+                        let y0 = ys.iter().cloned().fold(f32::MAX, f32::min);
+                        let y1 = ys.iter().cloned().fold(f32::MIN, f32::max);
+                        if x1 - x0 > 0.0 && y1 - y0 > 0.0 {
+                            placed.push((id, [x0, y0, x1, y1]));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let page_w = mbox[2] - mbox[0];
+    let page_h = mbox[3] - mbox[1];
+    // Pictures that were not placed (drawn inside a form, for instance) go on the page in order.
+    if placed.is_empty() {
+        let (w, h) = (pictures[0].1.width(), pictures[0].1.height());
+        let mut canvas = image::RgbImage::from_pixel(w, h * pictures.len() as u32, image::Rgb([255, 255, 255]));
+        for (k, (_, pic)) in pictures.iter().enumerate() {
+            imageops::replace(&mut canvas, pic, 0, (k as u32 * h) as i64);
+        }
+        return Some(canvas);
+    }
+    // Scale: the sharpest picture keeps its own resolution.
+    let mut scale = 0f32;
+    for (id, r) in &placed {
+        if let Some((_, pic)) = pictures.iter().find(|(p, _)| p == id) {
+            scale = scale.max(pic.width() as f32 / (r[2] - r[0]));
+        }
+    }
+    if scale <= 0.0 {
+        return None;
+    }
+    let cw = (page_w * scale).round().max(1.0) as u32;
+    let ch = (page_h * scale).round().max(1.0) as u32;
+    if cw as u64 * ch as u64 > 40_000_000 {
+        return None;
+    }
+    let mut canvas = image::RgbImage::from_pixel(cw, ch, image::Rgb([255, 255, 255]));
+    for (id, r) in &placed {
+        let Some((_, pic)) = pictures.iter().find(|(p, _)| p == id) else { continue };
+        let w = ((r[2] - r[0]) * scale).round().max(1.0) as u32;
+        let h = ((r[3] - r[1]) * scale).round().max(1.0) as u32;
+        let resized = if pic.width() == w && pic.height() == h { pic.clone() } else { imageops::resize(pic, w, h, FilterType::Triangle) };
+        let x = ((r[0] - mbox[0]) * scale).round() as i64;
+        let y = ((mbox[3] - r[3]) * scale).round() as i64;
+        imageops::replace(&mut canvas, &resized, x, y);
+    }
+    Some(canvas)
 }
 
 /// Colour channels of an image's colour space: DeviceRGB/DeviceGray, or an ICC profile's /N.
@@ -989,6 +1127,9 @@ mod live_pdf {
         let pics = super::pdf_page_images(std::path::Path::new(&p)).unwrap();
         for (i, (b, m)) in pics.iter().enumerate() {
             println!("picture {i}: {m} {} bytes", b.len());
+            if let Ok(out) = std::env::var("TXYNE_TEST_OUT") {
+                let _ = std::fs::write(format!("{out}-{i}.png"), b);
+            }
         }
         println!("count {}", pics.len());
     }
