@@ -121,6 +121,8 @@ pub struct TxyneApp {
     keep_item_id: Option<u64>,
     /// Stop of the running file-format job (BabelDOC or the text-layout job).
     keep_cancel: Arc<AtomicBool>,
+    /// Stop of the running picture translation.
+    pic_cancel: Arc<AtomicBool>,
     /// Progress text of that job, written by its worker thread.
     keep_phase: Arc<Mutex<String>>,
     /// Name of the file the last "Save with format" wrote.
@@ -289,6 +291,7 @@ impl TxyneApp {
             keep_pending: None,
             keep_item_id: None,
             keep_cancel: Arc::new(AtomicBool::new(false)),
+            pic_cancel: Arc::new(AtomicBool::new(false)),
             keep_phase: Arc::new(Mutex::new(String::new())),
             keep_status: None,
             last_source: None,
@@ -559,14 +562,14 @@ impl TxyneApp {
         });
     }
 
-    fn spawn_picture(&self, ctx: &egui::Context, id: u64, path: std::path::PathBuf) {
+    fn spawn_picture(&self, ctx: &egui::Context, id: u64, path: std::path::PathBuf, cancel: Arc<AtomicBool>) {
         // Its result is the picture as PNG bytes and the target language code.
         let tx = self.pic_tx.clone();
         let ctx = ctx.clone();
         let cfg = self.cfg.clone();
         let engine = self.engine.clone();
         std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| translate_picture(&path, &cfg, &engine)))
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| translate_picture(&path, &cfg, &engine, &cancel)))
                 .unwrap_or_else(|p| {
                     let msg = p
                         .downcast_ref::<String>()
@@ -781,7 +784,7 @@ impl TxyneApp {
     /// A failed item is shown with its error, and the next one goes on.
     /// A translation or a file-format job is running.
     fn working(&self) -> bool {
-        self.busy || self.keep_rx.is_some()
+        self.busy || self.keep_rx.is_some() || self.queue.iter().any(|d| d.status == DocStatus::Translating)
     }
 
     fn advance_queue(&mut self) {
@@ -875,7 +878,9 @@ impl TxyneApp {
         d.status = DocStatus::Translating;
         d.picture = None;
         let path = d.source.clone();
-        self.spawn_picture(ctx, id, path);
+        self.pic_cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.pic_cancel.clone();
+        self.spawn_picture(ctx, id, path, cancel);
     }
 
     fn start_translation(&mut self) {
@@ -1144,6 +1149,13 @@ impl TxyneApp {
                         }
                     }
                 }
+                Err(e) if e.to_lowercase().contains("cancel") => {
+                    log::info!("Picture translation stopped");
+                    self.queue_auto = false;
+                    if let Some(d) = self.queue.iter_mut().find(|d| d.id == id) {
+                        d.status = DocStatus::Ready;
+                    }
+                }
                 Err(e) => {
                     if let Some(d) = self.queue.iter_mut().find(|d| d.id == id) {
                         d.status = DocStatus::TranslateFailed(e);
@@ -1348,6 +1360,7 @@ impl TxyneApp {
                     if ui.button("⏹ Stop").clicked() {
                         self.cancel.store(true, Ordering::Relaxed);
                         self.keep_cancel.store(true, Ordering::Relaxed);
+                        self.pic_cancel.store(true, Ordering::Relaxed);
                         self.queue_auto = false;
                     }
                     ui.spinner();
@@ -3214,18 +3227,18 @@ fn output_ext_for(name: &str) -> String {
 
 /// Translates the text inside a picture and saves the copy next to it (`name-<code>.png`).
 /// The lines are found by the built-in OCR; the translation runs on the configured model.
-fn translate_picture(path: &std::path::Path, cfg: &crate::config::Config, engine: &crate::engine::Engine) -> Result<(Vec<u8>, String), String> {
+fn translate_picture(path: &std::path::Path, cfg: &crate::config::Config, engine: &crate::engine::Engine, cancel: &Arc<AtomicBool>) -> Result<(Vec<u8>, String), String> {
     log::info!("picture: start {}", path.display());
     if is_pdf(path) {
-        return translate_picture_pdf(path, cfg, engine);
+        return translate_picture_pdf(path, cfg, engine, cancel);
     }
     let img = image::open(path).map_err(|e| e.to_string())?.to_rgb8();
-    translate_picture_image(img, cfg, engine)
+    translate_picture_image(img, cfg, engine, cancel)
 }
 
 /// A scanned PDF: each page picture is translated in place; the pages go back into a PDF.
 /// A page without text is kept as it is.
-fn translate_picture_pdf(path: &std::path::Path, cfg: &crate::config::Config, engine: &crate::engine::Engine) -> Result<(Vec<u8>, String), String> {
+fn translate_picture_pdf(path: &std::path::Path, cfg: &crate::config::Config, engine: &crate::engine::Engine, cancel: &Arc<AtomicBool>) -> Result<(Vec<u8>, String), String> {
     let pages = crate::docs::pdf_page_images(path).map_err(|e| format!("{e:#}"))?;
     if pages.is_empty() {
         return Err("no pictures found in the PDF".into());
@@ -3235,7 +3248,10 @@ fn translate_picture_pdf(path: &std::path::Path, cfg: &crate::config::Config, en
     for (i, (bytes, _mime)) in pages.iter().enumerate() {
         log::info!("picture pdf: page {} of {}", i + 1, pages.len());
         let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?.to_rgb8();
-        match translate_picture_image(img.clone(), cfg, engine) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
+        match translate_picture_image(img.clone(), cfg, engine, cancel) {
             Ok((png, t)) => {
                 tgt = t;
                 out.push(png);
@@ -3309,8 +3325,11 @@ fn build_pdf(pages: &[Vec<u8>]) -> Result<Vec<u8>, String> {
 }
 
 /// Translates the text in one picture; the picture keeps its layout. Returns PNG bytes and the target code.
-fn translate_picture_image(img: image::RgbImage, cfg: &crate::config::Config, engine: &crate::engine::Engine) -> Result<(Vec<u8>, String), String> {
+fn translate_picture_image(img: image::RgbImage, cfg: &crate::config::Config, engine: &crate::engine::Engine, cancel: &Arc<AtomicBool>) -> Result<(Vec<u8>, String), String> {
     log::info!("picture: loaded {}x{}", img.width(), img.height());
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
     let lines = crate::ocr::read_lines(&img).map_err(|e| format!("{e:#}"))?;
     log::info!("picture: {} lines read", lines.len());
     if lines.is_empty() {
@@ -3340,7 +3359,7 @@ fn translate_picture_image(img: image::RgbImage, cfg: &crate::config::Config, en
     };
     let translate = |numbered: &str| -> anyhow::Result<String> {
         let (tx, rx) = channel::<LlmEvent>();
-        llm::translate_chunks(template.clone(), numbered, tx, Arc::new(AtomicBool::new(false)), || {});
+        llm::translate_chunks(template.clone(), numbered, tx, cancel.clone(), || {});
         let mut out = String::new();
         for ev in rx.try_iter() {
             match ev {
