@@ -14,6 +14,7 @@ pub enum LlmEvent {
     Error(String),
 }
 
+#[derive(Clone)]
 pub struct Request {
     pub base_url: String,
     pub api_key: String,
@@ -252,6 +253,48 @@ mod chunk_tests {
         assert!(parts.len() >= 10);
     }
 }
+/// One blocking, non-streamed chat request. Returns the answer without any `<think>` block.
+/// Used for whole-file translation, where the caller needs the complete text at once.
+pub fn complete(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    system: &str,
+    user: &str,
+    temperature: f32,
+) -> anyhow::Result<String> {
+    let body = serde_json::json!({
+        "model": if model.is_empty() { "default" } else { model },
+        "stream": false,
+        "temperature": temperature,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+    });
+    let mut r = agent()
+        .post(join(base_url, "chat/completions"))
+        .header("Content-Type", "application/json");
+    if !api_key.is_empty() {
+        r = r.header("Authorization", format!("Bearer {api_key}"));
+    }
+    let mut resp = r.send_json(&body)?;
+    if resp.status().as_u16() >= 400 {
+        let code = resp.status().as_u16();
+        let text = resp.body_mut().read_to_string().unwrap_or_default();
+        anyhow::bail!("HTTP {code}: {}", text.chars().take(400).collect::<String>());
+    }
+    let v: serde_json::Value = resp.body_mut().read_json()?;
+    let answer = v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
+    if answer.contains("<think>") && !answer.contains("</think>") {
+        anyhow::bail!("model did not finish its answer");
+    }
+    Ok(match answer.rfind("</think>") {
+        Some(i) => answer[i + 8..].trim().to_string(),
+        None => answer.trim().to_string(),
+    })
+}
+
 /// GET /models — list of model ids offered by the endpoint.
 pub fn list_models(base_url: &str, api_key: &str) -> anyhow::Result<Vec<String>> {
     let mut r = agent().get(join(base_url, "models"));

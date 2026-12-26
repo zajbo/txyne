@@ -3,17 +3,24 @@
 
 mod app;
 mod applog;
+mod babeldoc;
 mod brand;
 mod canary;
 mod config;
 mod docs;
+mod imgtrans;
 mod export;
+mod keepfmt;
+mod pdfkeep;
+mod pdfview;
+mod scanpdf;
 mod download;
 mod engine;
 mod hw;
 mod lang;
 mod llm;
 mod models;
+mod ocr;
 mod update;
 mod platform;
 mod voice;
