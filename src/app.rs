@@ -625,7 +625,6 @@ impl TxyneApp {
     /// and Save offers it afterwards.
     fn pdf_for_layout(&self) -> bool {
         self.queue.len() == 1
-            && self.cfg.pdf_babeldoc
             && crate::babeldoc::ready()
             && is_pdf(&self.queue[0].source)
             && crate::pdfkeep::has_text_layer(&self.queue[0].source)
@@ -2510,10 +2509,6 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
             changed |= ui.checkbox(&mut self.cfg.close_to_tray, "Close button hides to tray (otherwise it quits and frees RAM)").changed();
             changed |= ui.checkbox(&mut self.cfg.hide_on_minimize, "Hide to system tray when minimized").changed();
 
-            section(ui, "PDF translation");
-            changed |= ui.checkbox(&mut self.cfg.pdf_babeldoc, "Keep the layout of PDFs with BabelDOC (when it is installed in About)").changed();
-            ui.label(RichText::new("When off, or when BabelDOC is not installed, PDFs are translated as plain text in the built-in way.").weak().small());
-            ui.add_space(8.0);
             section(ui, "Voice input");
             changed |= ui.checkbox(&mut self.cfg.voice_enabled, "Enable push-to-talk (speech model runs on CPU)").changed();
             ui.horizontal(|ui| {
@@ -3402,7 +3397,7 @@ impl KeepJob<'_> {
         let src_name = if src.is_empty() { "the source language".to_string() } else { lang::name(&src) };
         // A PDF with a text layer goes through BabelDOC when it is installed: the layout is kept.
         // Scans keep the vision-model path below, since BabelDOC needs a text layer.
-        if ext_of(self.source) == "pdf" && cfg.pdf_babeldoc && crate::babeldoc::ready() && crate::pdfkeep::has_text_layer(self.source) {
+        if ext_of(self.source) == "pdf" && crate::babeldoc::ready() && crate::pdfkeep::has_text_layer(self.source) {
             log::info!("Save with format: PDF through BabelDOC ({src} -> {tgt}, endpoint {base}, model {model})");
             let lang_in = if src.is_empty() { cfg.source_lang.clone() } else { src.clone() };
             let mut status = |text: &str| {
