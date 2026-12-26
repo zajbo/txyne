@@ -119,6 +119,8 @@ pub struct TxyneApp {
     /// The file that Translate made: (source, translated file in a temp folder). Save copies it.
     /// Queue item whose file-format translation is running (its result goes to that row).
     keep_item_id: Option<u64>,
+    /// Stop of the running file-format job (BabelDOC or the text-layout job).
+    keep_cancel: Arc<AtomicBool>,
     /// Progress text of that job, written by its worker thread.
     keep_phase: Arc<Mutex<String>>,
     /// Name of the file the last "Save with format" wrote.
@@ -286,6 +288,7 @@ impl TxyneApp {
             pdf_out_path: None,
             keep_pending: None,
             keep_item_id: None,
+            keep_cancel: Arc::new(AtomicBool::new(false)),
             keep_phase: Arc::new(Mutex::new(String::new())),
             keep_status: None,
             last_source: None,
@@ -621,6 +624,8 @@ impl TxyneApp {
             *p = "Starting…".into();
         }
         self.keep_pending = Some((source.clone(), dst.clone()));
+        self.keep_cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.keep_cancel.clone();
         let (tx, rx) = channel();
         self.keep_rx = Some(rx);
         let cfg = self.cfg.clone();
@@ -637,6 +642,7 @@ impl TxyneApp {
                 fixed_src,
                 fixed_tgt,
                 hint: &hint,
+                cancel: &cancel,
             };
             let result = job.run(&phase, &ctx).map(|_| file_name(&dst));
             let _ = tx.send(result);
@@ -1164,6 +1170,16 @@ impl TxyneApp {
                         }
                     }
                 }
+                Err(e) if e.to_lowercase().contains("cancel") => {
+                    // Stopped by the user: the row is ready again, and Translate all does not go on.
+                    log::info!("Translation to the file's own format stopped");
+                    self.keep_status = None;
+                    self.queue_auto = false;
+                    if let Some(i) = item.and_then(|id| self.queue.iter().position(|d| d.id == id)) {
+                        self.queue[i].status = DocStatus::Ready;
+                        self.queue[i].kept = None;
+                    }
+                }
                 Err(e) => {
                     log::error!("Translation to the file's own format failed: {e}");
                     self.keep_status = None;
@@ -1328,9 +1344,11 @@ impl TxyneApp {
             lang_combo(ui, "tgt", &mut self.tgt_choice, &tgt_auto, &self.cfg.favorite_langs.clone());
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.busy {
+                if self.working() {
                     if ui.button("⏹ Stop").clicked() {
                         self.cancel.store(true, Ordering::Relaxed);
+                        self.keep_cancel.store(true, Ordering::Relaxed);
+                        self.queue_auto = false;
                     }
                     ui.spinner();
                     ui.label(RichText::new(&self.phase).weak());
@@ -3407,6 +3425,7 @@ struct KeepJob<'a> {
     fixed_src: Option<String>,
     fixed_tgt: Option<String>,
     hint: &'a str,
+    cancel: &'a Arc<AtomicBool>,
 }
 
 impl KeepJob<'_> {
@@ -3444,8 +3463,7 @@ impl KeepJob<'_> {
                 }
                 ctx.request_repaint();
             };
-            let cancel = AtomicBool::new(false);
-            crate::babeldoc::translate(self.source, self.dst, &lang_in, &tgt, &base, &key, &model, &cancel, &mut status)
+            crate::babeldoc::translate(self.source, self.dst, &lang_in, &tgt, &base, &key, &model, self.cancel, &mut status)
                 .map_err(|e| format!("{e:#}"))?;
             self.engine.touch();
             return Ok(());
@@ -3463,7 +3481,7 @@ impl KeepJob<'_> {
             }
             ctx.request_repaint();
         };
-        let cancel = AtomicBool::new(false);
+        let cancel = self.cancel.clone();
         let scanned = ext_of(self.source) == "pdf" && !crate::pdfkeep::has_text_layer(self.source);
         if scanned {
             // A scan has no text: the vision model reads each page first (same prompt as OCR).

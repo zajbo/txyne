@@ -99,6 +99,23 @@ fn run_python(args: &[&str], log: &Path) -> Result<()> {
     bail!("{} failed:\n{}", args.join(" "), tail(log));
 }
 
+/// BabelDOC runs in a job object: when Txyne exits, the job closes and every process of it ends,
+/// including the pool workers BabelDOC starts.
+static JOB: std::sync::OnceLock<Option<crate::platform::KillJob>> = std::sync::OnceLock::new();
+
+/// Stops BabelDOC and its workers (on Windows the whole process tree; the child alone elsewhere).
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let mut c = Command::new("taskkill");
+        c.args(["/PID", &child.id().to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null());
+        crate::platform::no_window_flag(&mut c);
+        let _ = c.status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// The newest progress line of BabelDOC's log (a line with a percentage, else the last line), for the status.
 fn last_progress(log: &Path) -> String {
     use std::io::{Read, Seek, SeekFrom};
@@ -344,14 +361,14 @@ pub fn translate(
         .spawn()
         .context("Cannot start BabelDOC")?;
 
+    JOB.get_or_init(crate::platform::KillJob::new).as_ref().map(|j| j.assign(&child));
     let started = std::time::Instant::now();
     let status_ok = loop {
         if let Some(st) = child.try_wait()? {
             break st.success();
         }
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_tree(&mut child);
             let _ = std::fs::remove_dir_all(&work);
             bail!("Cancelled");
         }
