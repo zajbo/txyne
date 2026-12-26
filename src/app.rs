@@ -872,6 +872,39 @@ impl TxyneApp {
         }
     }
 
+    /// The selected row when its translation is a file or a picture (not plain text).
+    fn selected_result_row(&self) -> Option<&QueuedDoc> {
+        self.selected
+            .and_then(|i| self.queue.get(i))
+            .filter(|d| d.kept.is_some() || d.picture.is_some())
+    }
+
+    /// Opens the selected row's translation as it will be saved, from a temporary copy, in the program for its type.
+    /// Nothing is written to the user's files. HTML keeps its script protection.
+    fn open_result_preview(&self) -> Result<(), String> {
+        let d = self.selected_result_row().ok_or_else(|| "Nothing to preview".to_string())?;
+        let dir = std::env::temp_dir().join("txyne-preview");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Preview folder: {e}"))?;
+        let path = if let Some(k) = &d.kept {
+            let name = k.file_name().map(|n| n.to_os_string()).unwrap_or_else(|| "translation".into());
+            let p = dir.join(name);
+            std::fs::copy(k, &p).map_err(|e| format!("Preview could not copy the translation: {e}"))?;
+            p
+        } else {
+            let png = d.picture.as_deref().unwrap_or_default();
+            let stem = d.source.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "picture".into());
+            let p = dir.join(format!("{stem}-{}.png", d.target));
+            std::fs::write(&p, png).map_err(|e| format!("Preview could not write the picture: {e}"))?;
+            p
+        };
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if matches!(ext.as_str(), "html" | "htm" | "xhtml") {
+            let text = std::fs::read_to_string(&path).map_err(|e| format!("Preview could not read the translation: {e}"))?;
+            return crate::docs::open_html_preview(&text);
+        }
+        crate::docs::open_file(&path)
+    }
+
     /// Translates the keep-picture queue item `id` in the background; its result comes back in `poll_misc`.
     fn translate_picture_item(&mut self, ctx: &egui::Context, id: u64) {
         let Some(d) = self.queue.iter_mut().find(|d| d.id == id) else { return };
@@ -1513,8 +1546,16 @@ impl TxyneApp {
                         if ui.add_enabled(!self.output.is_empty(), egui::Button::new("📋 Copy")).clicked() {
                             ui.ctx().copy_text(self.output.clone());
                         }
-                        if ui.add_enabled(!self.output.is_empty(), egui::Button::new("Preview")).clicked() {
-                            self.show_preview = true;
+                        // A finished file or picture row is previewed in its own program; text uses the Preview window.
+                        let has_file = self.selected_result_row().is_some();
+                        if ui.add_enabled(has_file || !self.output.is_empty(), egui::Button::new("Preview")).clicked() {
+                            if has_file {
+                                if let Err(e) = self.open_result_preview() {
+                                    self.error = Some(e);
+                                }
+                            } else {
+                                self.show_preview = true;
+                            }
                         }
                         // A translated picture is saved as PNG.
                         let pic_sel = self
