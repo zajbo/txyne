@@ -18,7 +18,7 @@
 
 * **Text:** type, paste or speak, press **Ctrl+Enter**. Or select text anywhere and press **Ctrl+Alt+T**.
 * **Documents:** drop in DOCX, ODT, EPUB, PDF, HTML, SRT/VTT and more.
-* **Keep the layout:** tick **Keep text formatting in pictures after translate**. Pictures and scanned PDFs keep their look, and only the text changes.
+* **Keep the layout:** tick **Keep formatting in translated pictures**. Pictures and scanned PDFs keep their look, and only the text changes.
 * **Translate all:** drop several files and press **Translate all**. They are translated one after another.
 
 ## How to start

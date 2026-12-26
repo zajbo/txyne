@@ -18,7 +18,7 @@
 
 * **Text:** napište, vložte nebo nadiktujte a stiskněte **Ctrl+Enter**. Nebo označte text v jakémkoli programu a stiskněte **Ctrl+Alt+T**.
 * **Dokumenty:** přetáhněte DOCX, ODT, EPUB, PDF, HTML, SRT/VTT a další.
-* **Zachování rozložení:** zaškrtněte **Keep text formatting in pictures after translate**. Obrázky a naskenované PDF si zachovají vzhled, mění se jen text.
+* **Zachování rozložení:** zaškrtněte **Keep formatting in translated pictures**. Obrázky a naskenované PDF si zachovají vzhled, mění se jen text.
 * **Přeložit vše:** přetáhněte více souborů a stiskněte **Translate all**. Překládají se postupně jeden po druhém.
 
 ## Jak začít

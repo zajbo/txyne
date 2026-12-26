@@ -1188,6 +1188,8 @@ impl TxyneApp {
                     self.start_queue_item(i);
                 }
             }
+            // A file that failed to read must not stop "Translate all": the next one goes on.
+            self.advance_queue();
             if self.pending_select == Some(id) {
                 self.pending_select = None;
                 if let Some(i) = self.queue.iter().position(|d| d.id == id) {
@@ -2426,7 +2428,7 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                 Self::prompt_editor(ui, "OCR/Vision prompt", &mut self.cfg.image_prompt, "Sent with every image", crate::config::DEFAULT_IMAGE_PROMPT, &mut changed);
                 ui.label("Pictures");
                 changed |= ui
-                    .checkbox(&mut self.cfg.keep_picture, "Keep text formatting in pictures after translate")
+                    .checkbox(&mut self.cfg.keep_picture, "Keep formatting in translated pictures")
                     .on_hover_text("Pictures and scanned PDFs are translated in place: the text changes, the layout stays. Save writes the file. Off: the picture is read as text by the vision model.")
                     .changed();
                 ui.end_row();
