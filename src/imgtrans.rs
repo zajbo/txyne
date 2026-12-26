@@ -9,8 +9,9 @@ use ab_glyph::{Font, FontRef, Glyph, PxScale, ScaleFont, point};
 use image::RgbImage;
 use std::collections::HashMap;
 
-static FONT_REGULAR: &[u8] = include_bytes!("../assets/fonts/DejaVuSans.ttf");
-static FONT_BOLD: &[u8] = include_bytes!("../assets/fonts/DejaVuSans-Bold.ttf");
+// Liberation Sans has the metrics of Arial, so translated text takes the room of the original (SIL OFL).
+static FONT_REGULAR: &[u8] = include_bytes!("../assets/fonts/LiberationSans-Regular.ttf");
+static FONT_BOLD: &[u8] = include_bytes!("../assets/fonts/LiberationSans-Bold.ttf");
 
 /// One line of text in the picture: its text and its box `[x0, y0, x1, y1]` in pixels.
 #[derive(Debug, Clone, PartialEq)]
@@ -72,11 +73,13 @@ pub fn render(img: &RgbImage, items: &[(Line, String)]) -> RgbImage {
     // 1) Erase: the ink of every box becomes the colour around it.
     let mut mask = vec![false; (w * h) as usize];
     let mut styles = Vec::with_capacity(items.len());
+    let mut bgs = Vec::with_capacity(items.len());
     for (line, _) in &items {
         let [x0, y0, x1, y1] = clamp_box(line.bbox, w, h);
         let bg = background(img, x0, y0, x1, y1);
         let (ink, density) = ink(img, x0, y0, x1, y1, bg);
         styles.push((ink, density));
+        bgs.push(bg);
         for y in y0.saturating_sub(2)..(y1 + 3).min(h) {
             for x in x0.saturating_sub(2)..(x1 + 3).min(w) {
                 if dist(img.get_pixel(x, y).0, bg) > 25.0 {
@@ -85,7 +88,7 @@ pub fn render(img: &RgbImage, items: &[(Line, String)]) -> RgbImage {
             }
         }
     }
-    let mask = dilate(&mask, w, h);
+    let mask = dilate(&dilate(&mask, w, h), w, h);
     inpaint(&mut out, &mask);
 
     // 2) Write the translation. Each line takes its size from its own box; the width it may
@@ -94,20 +97,35 @@ pub fn render(img: &RgbImage, items: &[(Line, String)]) -> RgbImage {
     for (idx, (line, text)) in items.iter().enumerate() {
         let [x0, y0, x1, y1] = clamp_box(line.bbox, w, h);
         let (ink, density) = styles[idx];
+        let bg = bgs[idx];
         let font = FontRef::try_from_slice(if density > BOLD_DENSITY { FONT_BOLD } else { FONT_REGULAR })
             .expect("bundled font is valid");
         let box_h = (y1 - y0).max(1) as f32;
-        let right = free_right(&items, idx, w, x1);
-        let box_w = (right.saturating_sub(x0)).max(x1 - x0).max(1) as f32;
+        // The text may use the room to the right up to the next drawn line or box border, not over it.
+        let left_stop = ink_stop(img, x0, y0, y1, -1, bg);
+        let right_stop = ink_stop(img, x1, y0, y1, 1, bg);
+        let right = free_right(&items, idx, w, x1).min(right_stop.saturating_sub(4)).max(x1);
+        let centred = is_centred(&items, idx);
+        let (anchor_x, box_w) = if centred {
+            // A centred label keeps its centre and grows the same way on both sides.
+            let cx = (x0 + x1) / 2;
+            let half = (cx.saturating_sub(left_stop + 4)).min(right.saturating_sub(cx)).max(1);
+            (cx, 2 * half)
+        } else {
+            (x0, right.saturating_sub(x0).max(x1 - x0))
+        };
+        let box_w = box_w.max(1) as f32;
         let mut size = (box_h * 1.0).max(9.0);
         while size > 9.0 && text_width(&font, size, text) > box_w {
             size -= 0.5;
         }
+        let tw = text_width(&font, size, text);
+        let start_x = if centred { anchor_x as f32 - tw / 2.0 } else { x0 as f32 };
         let scaled = font.as_scaled(PxScale::from(size));
         let ascent = scaled.ascent();
         let descent = scaled.descent();
         let baseline = y0 as f32 + (box_h - (ascent - descent)) / 2.0 + ascent;
-        draw_text(&mut out, &font, size, x0 as f32, baseline, text, ink);
+        draw_text(&mut out, &font, size, start_x, baseline, text, ink);
     }
     out
 }
@@ -166,6 +184,47 @@ fn free_right(items: &[&(Line, String)], idx: usize, w: u32, x1: u32) -> u32 {
         }
     }
     right.max(x1)
+}
+
+/// Where drawn ink (a line, a border, other text) stops the text going from `from` in direction `dir`
+/// (-1 left, 1 right), looking at the rows of the box. Returns the picture edge when nothing is hit.
+fn ink_stop(img: &RgbImage, from: u32, y0: u32, y1: u32, dir: i64, bg: [u8; 3]) -> u32 {
+    let (w, _) = img.dimensions();
+    let mut x = from as i64;
+    loop {
+        x += dir;
+        if x < 0 || x >= w as i64 {
+            return if dir < 0 { 0 } else { w };
+        }
+        let xu = x as u32;
+        for y in y0..=y1.min(img.height().saturating_sub(1)) {
+            if dist(img.get_pixel(xu, y).0, bg) > 60.0 {
+                return xu;
+            }
+        }
+    }
+}
+
+/// A line is centred when no other line shares its left or right edge and none sits right below or above it:
+/// a single label, such as a name under a figure, keeps its centre.
+fn is_centred(items: &[&(Line, String)], idx: usize) -> bool {
+    let me = items[idx].0.bbox;
+    let h = (me[3] - me[1]).max(1.0);
+    for (j, (other, _)) in items.iter().enumerate() {
+        if j == idx {
+            continue;
+        }
+        let o = other.bbox;
+        if (o[0] - me[0]).abs() <= 6.0 || (o[2] - me[2]).abs() <= 6.0 {
+            return false;
+        }
+        let overlap_x = me[2].min(o[2]) - me[0].max(o[0]);
+        let gap_y = (o[1] - me[3]).max(me[1] - o[3]);
+        if overlap_x > 0.0 && gap_y < 1.5 * h {
+            return false;
+        }
+    }
+    true
 }
 
 /// True when a translation is the same text as the original (ignoring case and spaces).
