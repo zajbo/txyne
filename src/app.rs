@@ -653,10 +653,59 @@ impl TxyneApp {
         });
     }
 
+    /// The "Keep formatting in translated pictures" option is read when a row is translated, not only when it was dropped.
+    /// A picture row turns into a text row when the option is off, and a text row of a picture turns into a picture row when it is on.
+    /// The old result of the row is dropped in both directions.
+    fn sync_picture_mode(&mut self, ctx: &egui::Context, i: usize) {
+        let Some(d) = self.queue.get(i) else { return };
+        if d.status == DocStatus::Translating {
+            return;
+        }
+        let id = d.id;
+        let path = d.source.clone();
+        let is_picture = crate::docs::is_image(&path) || (is_pdf(&path) && !crate::pdfkeep::has_text_layer(&path));
+        if !is_picture {
+            return;
+        }
+        if self.cfg.keep_picture {
+            if !d.picture_mode {
+                if let Ok(im) = image::open(&path) {
+                    let rgb = im.to_rgb8();
+                    let ci = egui::ColorImage::from_rgb([rgb.width() as usize, rgb.height() as usize], rgb.as_raw());
+                    let src = ctx.load_texture("picture-source", ci, egui::TextureOptions::LINEAR);
+                    self.pic_tex.insert(id, PicTex { src, out: None });
+                }
+                let d = &mut self.queue[i];
+                d.picture_mode = true;
+                d.picture = None;
+                d.kept = None;
+                d.text.clear();
+                d.output.clear();
+                d.target.clear();
+                d.needs_read = false;
+                d.translate_after_read = false;
+                d.status = DocStatus::Ready;
+            }
+        } else if d.picture_mode {
+            self.pic_tex.remove(&id);
+            let d = &mut self.queue[i];
+            d.picture_mode = false;
+            d.picture = None;
+            d.kept = None;
+            d.text.clear();
+            d.output.clear();
+            d.target.clear();
+            d.needs_read = true;
+            d.translate_after_read = false;
+            d.status = DocStatus::Ready;
+        }
+    }
+
     /// Translate button: a file in the list is translated as that file (see start_queue_item);
     /// typed text, or no file, goes through the text pipeline.
-    fn translate_clicked(&mut self, _ctx: &egui::Context) {
+    fn translate_clicked(&mut self, ctx: &egui::Context) {
         if let Some(i) = self.selected {
+            self.sync_picture_mode(ctx, i);
             if let Some(d) = self.queue.get(i) {
                 let typed = !self.input.trim().is_empty() && self.input != d.text;
                 if !d.picture_mode && d.can_translate() && !typed {
@@ -749,6 +798,7 @@ impl TxyneApp {
         }
         let ctx = self.ctx.clone();
         self.selected = Some(i);
+        self.sync_picture_mode(&ctx, i);
         if self.queue[i].picture_mode {
             let id = self.queue[i].id;
             self.translate_picture_item(&ctx, id);
@@ -1834,6 +1884,7 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
         match action {
             Some((i, QueueAction::Translate)) => {
                 self.queue_auto = false;
+                self.sync_picture_mode(ui.ctx(), i);
                 if self.queue[i].picture_mode {
                     let id = self.queue[i].id;
                     self.translate_picture_item(ui.ctx(), id);
