@@ -3496,12 +3496,32 @@ fn read_areas_with_vision(
         if i % 10 == 0 {
             log::info!("picture: vision model read {} of {n} areas, {:.0} s so far", i + 1, started.elapsed().as_secs_f32());
         }
+        // A text that is far longer than its box is not a reading (the model described the picture): the small reader reads that area.
+        let line_chars = w as f32 / (h.max(1) as f32 * 0.5);
+        let text = if text.chars().count() as f32 > 2.0 * line_chars + 10.0 {
+            log::error!("picture: area {} answer is too long for its box ({} characters); the built-in reader reads it", i + 1, text.chars().count());
+            let small = crate::ocr::read_lines(&crop).map(|l| l.iter().map(|x| x.text.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+            small.trim().to_string()
+        } else {
+            text
+        };
         if !text.is_empty() {
             lines.push(crate::imgtrans::Line { text, bbox: [b[0] as f32, b[1] as f32, b[2] as f32, b[3] as f32] });
         }
     }
     log::info!("picture: vision model finished {n} areas in {:.0} s, {} with text", started.elapsed().as_secs_f32(), lines.len());
     crate::ocr::set_note("");
+    // The read text is kept in a file, one area per line, so it can be checked.
+    let dump: String = lines
+        .iter()
+        .map(|l| format!("[{:.0},{:.0},{:.0},{:.0}] {}", l.bbox[0], l.bbox[1], l.bbox[2], l.bbox[3], l.text))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let path = std::env::temp_dir().join("txyne-picture-read.txt");
+    match std::fs::write(&path, dump) {
+        Ok(()) => log::info!("picture: read text written to {}", path.display()),
+        Err(e) => log::error!("picture: could not write the read text: {e}"),
+    }
     Ok(lines)
 }
 
@@ -3546,7 +3566,9 @@ fn translate_picture_image(img: image::RgbImage, cfg: &crate::config::Config, en
     let codes: Vec<String> = lang::all().into_iter().map(|l| l.0).collect();
     let code_refs: Vec<&str> = codes.iter().map(String::as_str).collect();
     let joined: String = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
-    let src = llm::detect_language(&base, &key, &model, &joined, &code_refs).unwrap_or_default();
+    // The first part of the text is enough to tell the language; a short sample keeps the detection quick.
+    let sample: String = joined.chars().take(1000).collect();
+    let src = llm::detect_language(&base, &key, &model, &sample, &code_refs).unwrap_or_default();
     let tgt = lang::smart_target(&src, &cfg.primary_lang, &cfg.secondary_lang);
     log::info!("picture: source {src:?}, target {tgt}");
     let src_name = if src.is_empty() { "the source language".to_string() } else { lang::name(&src).to_string() };
