@@ -124,7 +124,6 @@ pub struct TxyneApp {
     /// Stop of the running picture translation.
     pic_cancel: Arc<AtomicBool>,
     /// Progress text of that job, written by its worker thread.
-    keep_phase: Arc<Mutex<String>>,
     /// Name of the file the last "Save with format" wrote.
     keep_status: Option<String>,
     /// Source of the last document read or shown. Save suggests its name, also after Clear or pasted text.
@@ -292,7 +291,6 @@ impl TxyneApp {
             keep_item_id: None,
             keep_cancel: Arc::new(AtomicBool::new(false)),
             pic_cancel: Arc::new(AtomicBool::new(false)),
-            keep_phase: Arc::new(Mutex::new(String::new())),
             keep_status: None,
             last_source: None,
             engine: Engine::new(),
@@ -625,9 +623,6 @@ impl TxyneApp {
     ) {
         self.error = None;
         self.keep_status = None;
-        if let Ok(mut p) = self.keep_phase.lock() {
-            *p = "Starting…".into();
-        }
         self.keep_pending = Some((source.clone(), dst.clone()));
         self.keep_cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.keep_cancel.clone();
@@ -635,7 +630,6 @@ impl TxyneApp {
         self.keep_rx = Some(rx);
         let cfg = self.cfg.clone();
         let engine = self.engine.clone();
-        let phase = self.keep_phase.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let job = KeepJob {
@@ -649,7 +643,9 @@ impl TxyneApp {
                 hint: &hint,
                 cancel: &cancel,
             };
-            let result = job.run(&phase, &ctx).map(|_| file_name(&dst));
+            crate::ocr::start_clock();
+            let result = job.run(&ctx).map(|_| file_name(&dst));
+            crate::ocr::stop_clock();
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -1604,8 +1600,7 @@ impl TxyneApp {
                     if let Some(e) = &self.error {
                         err_label(ui, format!("⚠ {e}"));
                     } else if self.keep_rx.is_some() {
-                        let phase = self.keep_phase.lock().map(|p| p.clone()).unwrap_or_default();
-                        ui.label(RichText::new(phase).weak().small());
+                        // The status of the job is on the file's row.
                     } else if let Some(text) = &self.keep_status {
                         ui.label(RichText::new(text.as_str()).weak().small());
                     }
@@ -3660,7 +3655,7 @@ struct KeepJob<'a> {
 }
 
 impl KeepJob<'_> {
-    fn run(&self, phase: &Arc<Mutex<String>>, ctx: &egui::Context) -> Result<(), String> {
+    fn run(&self, ctx: &egui::Context) -> Result<(), String> {
         let cfg = self.cfg;
         let (base, key, model) = match cfg.backend {
             Backend::Api => (cfg.api_url.clone(), cfg.api_key.clone(), cfg.api_model.clone()),
@@ -3689,9 +3684,8 @@ impl KeepJob<'_> {
             log::info!("Save with format: PDF through BabelDOC ({src} -> {tgt}, endpoint {base}, model {model})");
             let lang_in = if src.is_empty() { cfg.source_lang.clone() } else { src.clone() };
             let mut status = |text: &str| {
-                if let Ok(mut p) = phase.lock() {
-                    *p = text.to_string();
-                }
+                // The row shows the status, with the clock.
+                crate::ocr::set_note(text);
                 ctx.request_repaint();
             };
             crate::babeldoc::translate(self.source, self.dst, &lang_in, &tgt, &base, &key, &model, self.cancel, &mut status)
@@ -3707,9 +3701,7 @@ impl KeepJob<'_> {
         let temperature = cfg.temperature;
         let mut ask = |user: &str| llm::complete(&base, &key, &model, &system, user, temperature);
         let mut progress = |done: usize, total: usize| {
-            if let Ok(mut p) = phase.lock() {
-                *p = format!("Translating {done} of {total} parts…");
-            }
+            crate::ocr::set_note(&format!("Translating {done} of {total} parts"));
             ctx.request_repaint();
         };
         let cancel = self.cancel.clone();

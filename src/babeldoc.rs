@@ -116,8 +116,8 @@ fn kill_tree(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-/// The newest progress line of BabelDOC's log (a line with a percentage, else the last line), for the status.
-fn last_progress(log: &Path) -> String {
+/// The percentage BabelDOC reported last in its log, for example `45%`; empty when it reported none.
+fn last_percent(log: &Path) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut f) = std::fs::File::open(log) else { return String::new() };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -130,12 +130,16 @@ fn last_progress(log: &Path) -> String {
     if f.read_to_string(&mut buf).is_err() {
         return String::new();
     }
-    let lines: Vec<&str> = buf.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let pick = lines.iter().rev().find(|l| l.contains('%')).or(lines.last());
-    match pick {
-        Some(l) => format!(" · {}", l.chars().take(100).collect::<String>()),
-        None => String::new(),
+    for line in buf.lines().rev() {
+        if let Some(at) = line.rfind('%') {
+            let digits: String = line[..at].chars().rev().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+            let digits: String = digits.chars().rev().collect();
+            if !digits.is_empty() {
+                return format!("{digits}%");
+            }
+        }
     }
+    String::new()
 }
 
 fn tail(path: &Path) -> String {
@@ -362,7 +366,6 @@ pub fn translate(
         .context("Cannot start BabelDOC")?;
 
     JOB.get_or_init(crate::platform::KillJob::new).as_ref().map(|j| j.assign(&child));
-    let started = std::time::Instant::now();
     let status_ok = loop {
         if let Some(st) = child.try_wait()? {
             break st.success();
@@ -372,12 +375,9 @@ pub fn translate(
             let _ = std::fs::remove_dir_all(&work);
             bail!("Cancelled");
         }
-        let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        status(&format!(
-            "Translating {name} with layout (BabelDOC), {} s{}",
-            started.elapsed().as_secs(),
-            last_progress(&log)
-        ));
+        // Short: the row shows the elapsed time, so only BabelDOC's percentage is added.
+        let pct = last_percent(&log);
+        status(&if pct.is_empty() { "BabelDOC".to_string() } else { format!("BabelDOC {pct}") });
         std::thread::sleep(Duration::from_millis(500));
     };
 
