@@ -1563,7 +1563,7 @@ impl TxyneApp {
                 egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).show(ui, |ui| {
                     // The pane keeps its full height, so the same placeholder sits in the same place for every file type.
                     ui.set_min_height(pane_h - 16.0);
-                    egui::ScrollArea::vertical().id_salt("out").max_height(pane_h - 16.0).stick_to_bottom(self.busy).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("out").max_height(pane_h - 16.0).auto_shrink([false, false]).stick_to_bottom(self.busy).show(ui, |ui| {
                         if let Some(pt) = &pic {
                             match &pt.out {
                                 Some(out) => {
