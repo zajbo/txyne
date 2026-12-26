@@ -21,8 +21,6 @@ const PY_VERSION: &str = "3.12.10";
 const PY_EMBED_URL: &str = "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip";
 const GET_PIP_URL: &str = "https://bootstrap.pypa.io/get-pip.py";
 const VERSION_FILE: &str = "VERSION";
-/// The version that was working before the last update: Rollback goes back to it.
-const PREVIOUS_FILE: &str = "PREVIOUS_VERSION";
 
 /// Windows flag: start the child process without a console window.
 #[cfg(windows)]
@@ -48,14 +46,6 @@ pub fn installed_version() -> Option<String> {
         return None;
     }
     std::fs::read_to_string(dir().join(VERSION_FILE))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-/// The version that Rollback goes back to, when it differs from the installed one.
-pub fn previous_version() -> Option<String> {
-    std::fs::read_to_string(dir().join(PREVIOUS_FILE))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -116,20 +106,43 @@ fn tail(path: &Path) -> String {
 }
 
 /// Installs BabelDOC. Worker thread; progress and errors go to `p`.
+/// An existing install is moved aside first: if the new install fails, the old one is put back.
 pub fn install(p: Arc<Progress>) {
-    let r = install_inner(&p);
-    match r {
+    let root = dir();
+    let py = python_dir();
+    let backup = root.join("python-previous");
+    let old_version = installed_version();
+    let _ = std::fs::remove_dir_all(&backup);
+    let had_install = py.exists();
+    if had_install {
+        if let Err(e) = std::fs::rename(&py, &backup) {
+            p.fail(format!("Cannot move the working BabelDOC aside: {e}"));
+            return;
+        }
+    }
+    match install_inner(&p) {
         Ok(()) => {
+            let _ = std::fs::remove_dir_all(&backup);
             p.set_label("BabelDOC installed");
             p.finished.store(true, Ordering::Relaxed);
         }
-        Err(e) => p.fail(format!("{e:#}")),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&py);
+            if had_install {
+                let _ = std::fs::rename(&backup, &py);
+                if let Some(v) = old_version {
+                    let _ = std::fs::write(root.join(VERSION_FILE), v);
+                }
+            }
+            let kept = if had_install { " The working BabelDOC was kept." } else { "" };
+            p.fail(format!("{e:#}.{kept}"));
+        }
     }
 }
 
 /// Moves BabelDOC to `to` inside the existing install. pip replaces the package only when the new one
 /// installs; if the new version does not start, the old one is put back and the error says so.
-/// The old version stays as the Rollback target.
+/// Rollback is a switch to the pinned BABELDOC_VERSION.
 pub fn switch_version(p: &Progress, to: &str) -> Result<()> {
     let from = installed_version().context("BabelDOC is not installed")?;
     if from == to {
@@ -155,9 +168,8 @@ pub fn switch_version(p: &Progress, to: &str) -> Result<()> {
             &["-m", "pip", "install", "--isolated", "--no-warn-script-location", "--disable-pip-version-check", &back],
             &log,
         );
-        bail!("BabelDOC {to} does not work with Txyne, so {from} is kept. Reason: {e:#}");
+        bail!("BabelDOC {to} does not work with Txyne, so BabelDOC {from} is kept. Reason: {e:#}");
     }
-    std::fs::write(root.join(PREVIOUS_FILE), &from)?;
     std::fs::write(root.join(VERSION_FILE), to)?;
     Ok(())
 }
@@ -233,7 +245,6 @@ fn install_inner(p: &Progress) -> Result<()> {
     }
 
     std::fs::write(root.join(VERSION_FILE), BABELDOC_VERSION)?;
-    let _ = std::fs::remove_file(root.join(PREVIOUS_FILE));
     Ok(())
 }
 

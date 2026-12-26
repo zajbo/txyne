@@ -2805,7 +2805,7 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                                 self.babel_confirm_remove = true;
                             }
                             if let Some(cur) = babel_ver.clone() {
-                                // Update: the newest release on PyPI. Rollback: the version before the last update.
+                                // Update: the newest release on PyPI. Rollback: the pinned, tested version.
                                 match &self.babel_check.res.clone() {
                                     _ if self.babel_check.busy() => {
                                         ui.spinner();
@@ -2824,9 +2824,11 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                                         }
                                     }
                                 }
-                                if let Some(prev) = crate::babeldoc::previous_version().filter(|p| *p != cur) {
-                                    if ui.small_button(format!("↩ Rollback to {prev}")).clicked() {
-                                        self.start_babel_switch(prev);
+                                // Rollback goes to the pinned version that Txyne was tested with.
+                                if cur != crate::babeldoc::BABELDOC_VERSION {
+                                    let pinned = crate::babeldoc::BABELDOC_VERSION.to_string();
+                                    if ui.small_button(format!("↩ Rollback to {pinned}")).on_hover_text("Goes back to the version Txyne was tested with").clicked() {
+                                        self.start_babel_switch(pinned);
                                     }
                                 }
                                 if let Some(Err(e)) = &self.babel_check.res {
