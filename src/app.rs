@@ -3498,7 +3498,7 @@ fn read_areas_with_vision(
         }
         // A text that is far longer than its box is not a reading (the model described the picture): the small reader reads that area.
         let line_chars = w as f32 / (h.max(1) as f32 * 0.5);
-        let text = if text.chars().count() as f32 > (3.0 * line_chars + 20.0).min(80.0) {
+        let text = if text.chars().count() as f32 > 3.0 * line_chars + 20.0 {
             log::error!("picture: area {} answer is too long for its box ({} characters); the built-in reader reads it", i + 1, text.chars().count());
             let small = crate::ocr::read_lines(&crop).map(|l| l.iter().map(|x| x.text.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
             small.trim().to_string()
