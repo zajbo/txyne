@@ -21,6 +21,8 @@ const PY_VERSION: &str = "3.12.10";
 const PY_EMBED_URL: &str = "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip";
 const GET_PIP_URL: &str = "https://bootstrap.pypa.io/get-pip.py";
 const VERSION_FILE: &str = "VERSION";
+/// The version that was working before the last update: Rollback goes back to it.
+const PREVIOUS_FILE: &str = "PREVIOUS_VERSION";
 
 /// Windows flag: start the child process without a console window.
 #[cfg(windows)]
@@ -49,6 +51,24 @@ pub fn installed_version() -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// The version that Rollback goes back to, when it differs from the installed one.
+pub fn previous_version() -> Option<String> {
+    std::fs::read_to_string(dir().join(PREVIOUS_FILE))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// The newest BabelDOC release on PyPI, e.g. "0.9.1".
+pub fn latest_version() -> Result<String> {
+    let mut resp = crate::download::agent()
+        .get("https://pypi.org/pypi/babeldoc/json")
+        .call()
+        .context("Cannot reach PyPI")?;
+    let v: serde_json::Value = resp.body_mut().read_json()?;
+    v["info"]["version"].as_str().map(str::to_string).context("PyPI did not answer with a version")
 }
 
 /// True when the PDF translator can run now.
@@ -101,6 +121,57 @@ pub fn install(p: Arc<Progress>) {
     match r {
         Ok(()) => {
             p.set_label("BabelDOC installed");
+            p.finished.store(true, Ordering::Relaxed);
+        }
+        Err(e) => p.fail(format!("{e:#}")),
+    }
+}
+
+/// Moves BabelDOC to `to` inside the existing install. pip replaces the package only when the new one
+/// installs; if the new version does not start, the old one is put back and the error says so.
+/// The old version stays as the Rollback target.
+pub fn switch_version(p: &Progress, to: &str) -> Result<()> {
+    let from = installed_version().context("BabelDOC is not installed")?;
+    if from == to {
+        return Ok(());
+    }
+    let root = dir();
+    let log = root.join("install.log");
+    let pip_cache = root.join("pip-cache");
+    let pip_cache_arg = pip_cache.to_string_lossy().to_string();
+    p.set_label(&format!("Installing BabelDOC {to} (a few minutes)…"));
+    let pkg = format!("babeldoc=={to}");
+    let installed = run_python(
+        &["-m", "pip", "install", "--isolated", "--cache-dir", &pip_cache_arg, "--no-warn-script-location", "--disable-pip-version-check", &pkg],
+        &log,
+    )
+    .and_then(|()| check_runs(&log));
+    let _ = std::fs::remove_dir_all(&pip_cache);
+    if let Err(e) = installed {
+        // Put the working version back, so the PDF translator keeps running.
+        p.set_label(&format!("Restoring BabelDOC {from}…"));
+        let back = format!("babeldoc=={from}");
+        let _ = run_python(
+            &["-m", "pip", "install", "--isolated", "--no-warn-script-location", "--disable-pip-version-check", &back],
+            &log,
+        );
+        bail!("BabelDOC {to} does not work with Txyne, so {from} is kept. Reason: {e:#}");
+    }
+    std::fs::write(root.join(PREVIOUS_FILE), &from)?;
+    std::fs::write(root.join(VERSION_FILE), to)?;
+    Ok(())
+}
+
+/// Checks that the installed BabelDOC still starts and answers its command line.
+fn check_runs(log: &Path) -> Result<()> {
+    run_python(&["-c", "import babeldoc.main; import importlib.metadata as m; print(m.version('babeldoc'))"], log)
+}
+
+/// Worker thread for the switch; the result comes back through `p` like an install.
+pub fn switch(p: Arc<Progress>, to: String) {
+    match switch_version(&p, &to) {
+        Ok(()) => {
+            p.set_label(&format!("BabelDOC {to} installed"));
             p.finished.store(true, Ordering::Relaxed);
         }
         Err(e) => p.fail(format!("{e:#}")),
@@ -162,6 +233,7 @@ fn install_inner(p: &Progress) -> Result<()> {
     }
 
     std::fs::write(root.join(VERSION_FILE), BABELDOC_VERSION)?;
+    let _ = std::fs::remove_file(root.join(PREVIOUS_FILE));
     Ok(())
 }
 

@@ -138,6 +138,8 @@ pub struct TxyneApp {
     engine_dl: Option<Arc<Progress>>,
     /// BabelDOC install progress (About).
     babel_dl: Option<Arc<Progress>>,
+    /// Latest BabelDOC release on PyPI (About).
+    babel_check: Check,
     /// Files dropped while BabelDOC is missing: waiting for the user's answer.
     babel_offer: Option<Vec<std::path::PathBuf>>,
     /// The user chose not to install BabelDOC when offered.
@@ -295,6 +297,7 @@ impl TxyneApp {
             downloads: Vec::new(),
             engine_dl: None,
             babel_dl: None,
+            babel_check: Check::default(),
             babel_offer: None,
             babel_declined: false,
             babel_confirm_remove: false,
@@ -447,6 +450,22 @@ impl TxyneApp {
             }
             None => {}
         }
+    }
+
+    /// Update or Rollback of BabelDOC to `to`, in the background, like the install.
+    fn start_babel_switch(&mut self, to: String) {
+        let p = Progress::new("Starting…");
+        self.babel_dl = Some(p.clone());
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let p2 = p.clone();
+            let h = std::thread::spawn(move || crate::babeldoc::switch(p2, to));
+            while !h.is_finished() {
+                ctx.request_repaint();
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            ctx.request_repaint();
+        });
     }
 
     fn start_babel_install(&mut self) {
@@ -2654,6 +2673,7 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
             ui.label(RichText::new("Each part that can be updated on its own has its own button. Libraries built into the program update together with it.").weak().small());
             ui.add_space(6.0);
             self.llama_check.poll();
+            self.babel_check.poll();
             self.voice_check.poll();
             egui::Grid::new("tools").num_columns(4).striped(true).spacing([18.0, 8.0]).show(ui, |ui| {
                 ui.strong("Component");
@@ -2783,6 +2803,35 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                             }
                             if babel_ver.is_some() && ui.small_button("Remove").clicked() {
                                 self.babel_confirm_remove = true;
+                            }
+                            if let Some(cur) = babel_ver.clone() {
+                                // Update: the newest release on PyPI. Rollback: the version before the last update.
+                                match &self.babel_check.res.clone() {
+                                    _ if self.babel_check.busy() => {
+                                        ui.spinner();
+                                    }
+                                    Some(Ok(latest)) if *latest != cur => {
+                                        if ui.small_button(format!("⬆ Update to {latest}")).on_hover_text("Installs the newest BabelDOC; the working one is kept if it fails").clicked() {
+                                            self.start_babel_switch(latest.clone());
+                                        }
+                                    }
+                                    Some(Ok(_)) => {
+                                        ui.label("✔ latest");
+                                    }
+                                    _ => {
+                                        if ui.small_button("Check").clicked() {
+                                            self.babel_check.start(&self.ctx, crate::babeldoc::latest_version);
+                                        }
+                                    }
+                                }
+                                if let Some(prev) = crate::babeldoc::previous_version().filter(|p| *p != cur) {
+                                    if ui.small_button(format!("↩ Rollback to {prev}")).clicked() {
+                                        self.start_babel_switch(prev);
+                                    }
+                                }
+                                if let Some(Err(e)) = &self.babel_check.res {
+                                    ui.label(RichText::new(e).weak().small());
+                                }
                             }
                         }
                     }
