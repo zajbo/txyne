@@ -3721,6 +3721,8 @@ impl KeepJob<'_> {
             crate::scanpdf::translate_scan(self.source, self.dst, &mut transcribe, &mut ask, &mut progress, &cancel)
                 .map_err(|e| format!("{e:#}"))?;
         } else {
+            // Until the first part is counted (the file is still being read), say so on the row.
+            crate::ocr::set_note("Reading the file…");
             keepfmt::translate_file(self.source, self.dst, &mut ask, &mut progress, &cancel).map_err(|e| format!("{e:#}"))?;
         }
         self.engine.touch();
