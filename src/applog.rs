@@ -45,7 +45,7 @@ pub fn init() {
     }
     if log::set_boxed_logger(Box::new(FileLog)).is_ok() {
         log::set_max_level(log::LevelFilter::Info);
-        log::info!("Txyne {} started", env!("CARGO_PKG_VERSION"));
+        log::info!("Txyne {} ({}) started", env!("CARGO_PKG_VERSION"), env!("TXYNE_COMMIT"));
     }
 }
 

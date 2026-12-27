@@ -102,6 +102,8 @@ pub struct TxyneApp {
     src_image: Option<(u64, egui::TextureHandle)>,
     /// Stop flag of the file being read (OCR); Stop sets it and the request is dropped.
     read_stop: Arc<AtomicBool>,
+    /// Reads started and not yet returned (a stopped read may still be ending).
+    read_inflight: usize,
     md_cache: egui_commonmark::CommonMarkCache,
     /// "Translate all" is running: start the next pending document when one finishes.
     queue_auto: bool,
@@ -289,6 +291,7 @@ impl TxyneApp {
             was_working: false,
             src_image: None,
             read_stop: Arc::new(AtomicBool::new(false)),
+            read_inflight: 0,
             md_cache: egui_commonmark::CommonMarkCache::default(),
             queue_auto: false,
             doc_tx,
@@ -610,6 +613,7 @@ impl TxyneApp {
         let engine = self.engine.clone();
         let stop = Arc::new(AtomicBool::new(false));
         self.read_stop = stop.clone();
+        self.read_inflight += 1;
         std::thread::spawn(move || {
             crate::llm::set_stop_flag(stop);
             let result = read_document(&path, &cfg, &engine);
@@ -722,6 +726,10 @@ impl TxyneApp {
     /// Translate button: a file in the list is translated as that file (see start_queue_item);
     /// typed text, or no file, goes through the text pipeline.
     fn translate_clicked(&mut self, ctx: &egui::Context) {
+        // One file at a time: while a job runs, the button is Stop, and nothing else starts.
+        if self.working() {
+            return;
+        }
         if let Some(i) = self.selected {
             self.sync_picture_mode(ctx, i);
             if let Some(d) = self.queue.get(i) {
@@ -862,7 +870,7 @@ impl TxyneApp {
     /// A failed item is shown with its error, and the next one goes on.
     /// A translation or a file-format job is running.
     fn working(&self) -> bool {
-        self.busy || self.keep_rx.is_some() || self.queue.iter().any(|d| d.status == DocStatus::Translating)
+        any_job_running(self.busy, self.keep_rx.is_some(), self.queue.iter().map(|d| &d.status), self.read_inflight)
     }
 
     /// Stop: every job stops at its next check, and a file being read goes back to Ready. Late results are dropped.
@@ -882,7 +890,7 @@ impl TxyneApp {
 
     /// A file is being read (OCR or text extraction).
     fn reading(&self) -> bool {
-        self.queue.iter().any(|d| d.status == DocStatus::Reading)
+        self.read_inflight > 0 || self.queue.iter().any(|d| d.status == DocStatus::Reading)
     }
 
     fn advance_queue(&mut self) {
@@ -1238,7 +1246,7 @@ impl TxyneApp {
                     self.focus_input = true;
                     if let Some(s) = sel {
                         self.input = s;
-                        if self.cfg.auto_translate_on_hotkey {
+                        if self.cfg.auto_translate_on_hotkey && !self.working() {
                             self.start_translation();
                         }
                     }
@@ -1387,6 +1395,7 @@ impl TxyneApp {
             self.advance_queue();
         }
         while let Ok(msg) = self.doc_rx.try_recv() {
+            self.read_inflight = self.read_inflight.saturating_sub(1);
             let id = msg.id;
             let mut translate_now = false;
             // A read that was stopped (the row went back to Ready) is dropped when its result comes.
@@ -1700,16 +1709,20 @@ impl TxyneApp {
                         ui.add(te);
                     });
                 });
+                // An error gets its own line, so it never runs under the buttons on this row.
+                if let Some(e) = &self.error {
+                    err_label(ui, format!("⚠ {e}"));
+                }
                 ui.horizontal(|ui| {
                     if let Some(n) = &self.picture_note {
                         ui.label(RichText::new(n).weak());
                     }
-                    if let Some(e) = &self.error {
-                        err_label(ui, format!("⚠ {e}"));
-                    } else if self.keep_rx.is_some() {
-                        // The status of the job is on the file's row.
-                    } else if let Some(text) = &self.keep_status {
-                        ui.label(RichText::new(text.as_str()).weak().small());
+                    if self.error.is_none() {
+                        if self.keep_rx.is_some() {
+                            // The status of the job is on the file's row.
+                        } else if let Some(text) = &self.keep_status {
+                            ui.label(RichText::new(text.as_str()).weak().small());
+                        }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let shown_text = self.shown_output().to_string();
@@ -3382,7 +3395,7 @@ impl eframe::App for TxyneApp {
             );
         }
         // Shortcuts
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)) {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)) && !self.working() {
             self.start_translation();
         }
         // Esc minimises to the taskbar ("Hide to system tray when minimized" still applies).
@@ -3442,7 +3455,7 @@ fn bar(ui: &mut egui::Ui, fraction: f32, width: f32, text: impl Into<String>) {
 fn err_label(ui: &mut egui::Ui, text: impl Into<String>) {
     let text: String = text.into();
     let r = ui
-        .add(egui::Label::new(RichText::new(&text).color(Color32::from_rgb(230, 90, 90))).truncate().sense(egui::Sense::click()))
+        .add(egui::Label::new(RichText::new(&text).color(Color32::from_rgb(230, 90, 90))).wrap().sense(egui::Sense::click()))
         .on_hover_text(&text);
     r.context_menu(|ui| {
         if ui.button("Copy").clicked() {
@@ -4389,3 +4402,37 @@ fn build_tray(tx: Sender<AppEvent>, ctx: egui::Context) -> Option<tray_icon::Tra
         .build()
         .ok()
 }
+
+/// True when any job is running or still ending: a translation, a file-format job, or a file being read.
+/// Every way of starting work checks this, so one file runs at a time.
+fn any_job_running<'a>(busy: bool, keep_running: bool, statuses: impl Iterator<Item = &'a DocStatus>, reads_in_flight: usize) -> bool {
+    busy || keep_running || reads_in_flight > 0 || statuses.into_iter().any(|s| matches!(s, DocStatus::Translating | DocStatus::Reading))
+}
+
+#[cfg(test)]
+mod job_guard_tests {
+    use super::*;
+
+    #[test]
+    fn a_reading_file_is_a_running_job() {
+        assert!(any_job_running(false, false, [DocStatus::Reading].iter(), 0));
+    }
+
+    #[test]
+    fn a_read_still_ending_is_a_running_job() {
+        assert!(any_job_running(false, false, [DocStatus::Ready].iter(), 1));
+    }
+
+    #[test]
+    fn a_translation_or_file_job_is_a_running_job() {
+        assert!(any_job_running(true, false, std::iter::empty(), 0));
+        assert!(any_job_running(false, true, std::iter::empty(), 0));
+        assert!(any_job_running(false, false, [DocStatus::Translating].iter(), 0));
+    }
+
+    #[test]
+    fn an_idle_queue_is_free() {
+        assert!(!any_job_running(false, false, [DocStatus::Ready, DocStatus::Done].iter(), 0));
+    }
+}
+
