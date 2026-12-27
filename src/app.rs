@@ -3543,7 +3543,7 @@ fn read_areas_with_vision(
         };
         let mut png = Vec::new();
         crop.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
-        crate::ocr::set_note(&format!("Reading {} of {n}", i + 1));
+        crate::ocr::set_note(&format!("Reading {} of {n} · {}%", i + 1, i * 100 / n.max(1)));
         let text = match crate::llm::read_image_limited(base, key, model, PROMPT, &png, "image/png", timeout, Some(96)) {
             Ok(t) => t.trim().to_string(),
             Err(e) if format!("{e:#}").contains("returned no text") => String::new(),
@@ -3769,7 +3769,7 @@ impl KeepJob<'_> {
         let temperature = cfg.temperature;
         let mut ask = |user: &str| llm::complete(&base, &key, &model, &system, user, temperature);
         let mut progress = |done: usize, total: usize| {
-            crate::ocr::set_note(&format!("Translating {done} of {total} parts"));
+            crate::ocr::set_note(&format!("Translating {done} of {total} parts · {}%", done * 100 / total.max(1)));
             ctx.request_repaint();
         };
         let cancel = self.cancel.clone();
