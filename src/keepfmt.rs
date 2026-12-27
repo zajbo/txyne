@@ -412,6 +412,8 @@ pub fn translate_segments(
         if cancel.load(Ordering::Relaxed) {
             bail!("cancelled");
         }
+        // Report before the first answer comes back, so the row shows "0 of N" from the start.
+        progress(i, total);
         let prompt = batch
             .iter()
             .enumerate()
