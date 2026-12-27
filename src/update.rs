@@ -46,8 +46,12 @@ pub fn latest() -> anyhow::Result<Release> {
         .as_array()
         .and_then(|a| {
             a.iter()
-                .find(|x| x["name"].as_str() == Some("txyne.exe"))
-                .or_else(|| a.iter().find(|x| x["name"].as_str().map(|n| n.ends_with(".exe")).unwrap_or(false)))
+                .find(|x| {
+                    x["name"]
+                        .as_str()
+                        .map(|n| n.starts_with("txyne-") && n.ends_with(".exe"))
+                        .unwrap_or(false)
+                })
         })
         .ok_or_else(|| anyhow::anyhow!("release {tag} has no .exe asset"))?;
     Ok(Release {
