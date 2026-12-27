@@ -14,6 +14,7 @@ pub enum LlmEvent {
     Error(String),
 }
 
+#[derive(Clone)]
 pub struct Request {
     pub base_url: String,
     pub api_key: String,
@@ -252,6 +253,48 @@ mod chunk_tests {
         assert!(parts.len() >= 10);
     }
 }
+/// One blocking, non-streamed chat request. Returns the answer without any `<think>` block.
+/// Used for whole-file translation, where the caller needs the complete text at once.
+pub fn complete(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    system: &str,
+    user: &str,
+    temperature: f32,
+) -> anyhow::Result<String> {
+    let body = serde_json::json!({
+        "model": if model.is_empty() { "default" } else { model },
+        "stream": false,
+        "temperature": temperature,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+    });
+    let mut r = agent()
+        .post(join(base_url, "chat/completions"))
+        .header("Content-Type", "application/json");
+    if !api_key.is_empty() {
+        r = r.header("Authorization", format!("Bearer {api_key}"));
+    }
+    let mut resp = r.send_json(&body)?;
+    if resp.status().as_u16() >= 400 {
+        let code = resp.status().as_u16();
+        let text = resp.body_mut().read_to_string().unwrap_or_default();
+        anyhow::bail!("HTTP {code}: {}", text.chars().take(400).collect::<String>());
+    }
+    let v: serde_json::Value = resp.body_mut().read_json()?;
+    let answer = v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
+    if answer.contains("<think>") && !answer.contains("</think>") {
+        anyhow::bail!("model did not finish its answer");
+    }
+    Ok(match answer.rfind("</think>") {
+        Some(i) => answer[i + 8..].trim().to_string(),
+        None => answer.trim().to_string(),
+    })
+}
+
 /// GET /models — list of model ids offered by the endpoint.
 pub fn list_models(base_url: &str, api_key: &str) -> anyhow::Result<Vec<String>> {
     let mut r = agent().get(join(base_url, "models"));
@@ -280,13 +323,28 @@ pub fn read_image(
     mime: &str,
     timeout: Duration,
 ) -> anyhow::Result<String> {
+    read_image_limited(base_url, api_key, model, prompt, bytes, mime, timeout, None)
+}
+
+/// Like `read_image`, with an output limit and thinking switched off, for short answers such as one line of text.
+#[allow(clippy::too_many_arguments)]
+pub fn read_image_limited(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    prompt: &str,
+    bytes: &[u8],
+    mime: &str,
+    timeout: Duration,
+    max_tokens: Option<u32>,
+) -> anyhow::Result<String> {
     use base64::Engine as _;
     use std::io::Read as _;
     let data_url = format!(
         "data:{mime};base64,{}",
         base64::engine::general_purpose::STANDARD.encode(bytes)
     );
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "model": if model.is_empty() { "default" } else { model },
         "stream": false,
         "temperature": 0.0,
@@ -298,6 +356,10 @@ pub fn read_image(
             ],
         }],
     });
+    if let Some(n) = max_tokens {
+        body["max_tokens"] = serde_json::json!(n);
+        body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
+    }
     let ocr: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(Some(timeout))
@@ -333,6 +395,12 @@ pub fn read_image(
         .unwrap_or("")
         .trim()
         .to_string();
+    log::info!(
+        "image model {model}: {} characters back, {} tokens written, finish reason {}",
+        out.len(),
+        v["usage"]["completion_tokens"].as_u64().map(|n| n.to_string()).unwrap_or_else(|| "?".into()),
+        v["choices"][0]["finish_reason"].as_str().unwrap_or("?")
+    );
     if out.is_empty() {
         anyhow::bail!("The model returned no text for this image.");
     }
