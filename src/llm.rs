@@ -312,7 +312,22 @@ pub fn list_models(base_url: &str, api_key: &str) -> anyhow::Result<Vec<String>>
         .unwrap_or_default())
 }
 
-/// Reads the text in an image with a vision model (OCR). One request, not streamed.
+thread_local! {
+    /// Stop flag of the job that runs on this thread (set by `set_stop_flag`).
+    static STOP: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Makes the image requests of this thread stop when `flag` is set. A stopped request is streamed, and its
+/// connection is dropped at once, so the server stops generating instead of finishing the answer for nobody.
+pub fn set_stop_flag(flag: Arc<AtomicBool>) {
+    STOP.with(|s| *s.borrow_mut() = Some(flag));
+}
+
+fn stop_flag() -> Option<Arc<AtomicBool>> {
+    STOP.with(|s| s.borrow().clone())
+}
+
+/// Reads the text in an image with a vision model (OCR). One request; streamed only when a stop flag is set.
 /// The image goes inline as a base64 data URL, which Ollama, LM Studio and cloud APIs accept.
 pub fn read_image(
     base_url: &str,
@@ -360,6 +375,10 @@ pub fn read_image_limited(
         body["max_tokens"] = serde_json::json!(n);
         body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
     }
+    let stop = stop_flag();
+    if stop.is_some() {
+        body["stream"] = serde_json::json!(true);
+    }
     let ocr: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(Some(timeout))
@@ -380,27 +399,45 @@ pub fn read_image_limited(
         other => anyhow::anyhow!("Image reading failed: {other}"),
     })?;
     let code = resp.status().as_u16();
-    let mut text = String::new();
-    resp.body_mut()
-        .with_config()
-        .limit(u64::MAX)
-        .reader()
-        .read_to_string(&mut text)?;
-    if code >= 400 {
-        anyhow::bail!("HTTP {code}: {}", text.chars().take(400).collect::<String>());
-    }
-    let v: serde_json::Value = serde_json::from_str(&text)?;
-    let out = v["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    log::info!(
-        "image model {model}: {} characters back, {} tokens written, finish reason {}",
-        out.len(),
-        v["usage"]["completion_tokens"].as_u64().map(|n| n.to_string()).unwrap_or_else(|| "?".into()),
-        v["choices"][0]["finish_reason"].as_str().unwrap_or("?")
-    );
+    let out = if let Some(stop) = stop {
+        if code >= 400 {
+            let mut text = String::new();
+            resp.body_mut().with_config().limit(u64::MAX).reader().read_to_string(&mut text)?;
+            anyhow::bail!("HTTP {code}: {}", text.chars().take(400).collect::<String>());
+        }
+        let reader = std::io::BufReader::new(resp.body_mut().with_config().limit(u64::MAX).reader());
+        let mut out = String::new();
+        for line in reader.lines() {
+            if stop.load(Ordering::Relaxed) {
+                // Leaving the loop drops the response, which closes the connection.
+                anyhow::bail!("Stopped");
+            }
+            let line = line?;
+            let Some(data) = line.strip_prefix("data:") else { continue };
+            let data = data.trim();
+            if data == "[DONE]" {
+                break;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else { continue };
+            if let Some(t) = v["choices"][0]["delta"]["content"].as_str() {
+                out.push_str(t);
+            }
+        }
+        out.trim().to_string()
+    } else {
+        let mut text = String::new();
+        resp.body_mut()
+            .with_config()
+            .limit(u64::MAX)
+            .reader()
+            .read_to_string(&mut text)?;
+        if code >= 400 {
+            anyhow::bail!("HTTP {code}: {}", text.chars().take(400).collect::<String>());
+        }
+        let v: serde_json::Value = serde_json::from_str(&text)?;
+        v["choices"][0]["message"]["content"].as_str().unwrap_or("").trim().to_string()
+    };
+    log::info!("image model {model}: {} characters back", out.len());
     if out.is_empty() {
         anyhow::bail!("The model returned no text for this image.");
     }

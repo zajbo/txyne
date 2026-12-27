@@ -98,6 +98,8 @@ pub struct TxyneApp {
     was_working: bool,
     /// The picture of the selected image file shown in the source pane before it is read (text route).
     src_image: Option<(u64, egui::TextureHandle)>,
+    /// Stop flag of the file being read (OCR); Stop sets it and the request is dropped.
+    read_stop: Arc<AtomicBool>,
     md_cache: egui_commonmark::CommonMarkCache,
     /// "Translate all" is running: start the next pending document when one finishes.
     queue_auto: bool,
@@ -283,6 +285,7 @@ impl TxyneApp {
             peeking: false,
             was_working: false,
             src_image: None,
+            read_stop: Arc::new(AtomicBool::new(false)),
             md_cache: egui_commonmark::CommonMarkCache::default(),
             queue_auto: false,
             doc_tx,
@@ -576,6 +579,7 @@ impl TxyneApp {
         let cfg = self.cfg.clone();
         let engine = self.engine.clone();
         std::thread::spawn(move || {
+            crate::llm::set_stop_flag(cancel.clone());
             crate::ocr::start_clock();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| translate_picture(&path, &cfg, &engine, &cancel)))
                 .unwrap_or_else(|p| {
@@ -596,12 +600,15 @@ impl TxyneApp {
         });
     }
 
-    fn spawn_read(&self, ctx: &egui::Context, id: u64, path: std::path::PathBuf) {
+    fn spawn_read(&mut self, ctx: &egui::Context, id: u64, path: std::path::PathBuf) {
         let tx = self.doc_tx.clone();
         let ctx = ctx.clone();
         let cfg = self.cfg.clone();
         let engine = self.engine.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.read_stop = stop.clone();
         std::thread::spawn(move || {
+            crate::llm::set_stop_flag(stop);
             let result = read_document(&path, &cfg, &engine);
             let _ = tx.send(DocRead { id, result });
             ctx.request_repaint();
@@ -1529,6 +1536,7 @@ impl TxyneApp {
                         self.pic_cancel.store(true, Ordering::Relaxed);
                         self.queue_auto = false;
                         // A file being read (OCR) goes back to Ready; its late result is dropped in poll_misc.
+                        self.read_stop.store(true, Ordering::Relaxed);
                         for d in self.queue.iter_mut().filter(|d| d.status == DocStatus::Reading) {
                             d.status = DocStatus::Ready;
                             d.needs_read = true;
