@@ -96,6 +96,8 @@ pub struct TxyneApp {
     peeking: bool,
     /// Whether a job was running at the last frame; used to end peeking when the queue stops.
     was_working: bool,
+    /// The picture of the selected image file shown in the source pane before it is read (text route).
+    src_image: Option<(u64, egui::TextureHandle)>,
     md_cache: egui_commonmark::CommonMarkCache,
     /// "Translate all" is running: start the next pending document when one finishes.
     queue_auto: bool,
@@ -280,6 +282,7 @@ impl TxyneApp {
             show_preview: false,
             peeking: false,
             was_working: false,
+            src_image: None,
             md_cache: egui_commonmark::CommonMarkCache::default(),
             queue_auto: false,
             doc_tx,
@@ -1463,6 +1466,7 @@ impl TxyneApp {
     fn ui_translate(&mut self, ui: &mut egui::Ui) {
         self.update_detection();
         self.update_pdf_views(ui.ctx());
+        self.update_source_image(ui.ctx());
         let pic = self.selected_pic();
         // Language bar
         ui.horizontal(|ui| {
@@ -1565,6 +1569,10 @@ impl TxyneApp {
                         }
                         if let Some(view) = self.pdf_src.as_ref() {
                             crate::pdfview::show(ui, view, pane_w - 24.0);
+                            return;
+                        }
+                        if let Some((_, tex)) = &self.src_image {
+                            ui.add(egui::Image::new(tex).max_size(egui::vec2(ui.available_width(), pane_h - 24.0)));
                             return;
                         }
                         // A finished row shown while another file runs: its text, read-only.
@@ -1727,6 +1735,28 @@ impl TxyneApp {
                 ui.set_width(width);
                 self.ui_queue(ui);
             });
+        }
+    }
+
+    /// Loads the picture of the selected image file while it is not read yet (text route), so the source pane shows it.
+    /// After OCR the recognised text is shown instead.
+    fn update_source_image(&mut self, ctx: &egui::Context) {
+        let want = self
+            .selected
+            .and_then(|i| self.queue.get(i))
+            .filter(|d| !d.picture_mode && d.text.is_empty() && crate::docs::is_image(&d.source))
+            .map(|d| (d.id, d.source.clone()));
+        match want {
+            Some((id, path)) => {
+                if self.src_image.as_ref().is_none_or(|(k, _)| *k != id) {
+                    self.src_image = image::open(&path).ok().map(|im| {
+                        let rgb = im.to_rgb8();
+                        let ci = egui::ColorImage::from_rgb([rgb.width() as usize, rgb.height() as usize], rgb.as_raw());
+                        (id, ctx.load_texture("image-source-text", ci, egui::TextureOptions::LINEAR))
+                    });
+                }
+            }
+            None => self.src_image = None,
         }
     }
 
