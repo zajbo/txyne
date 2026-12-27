@@ -863,6 +863,11 @@ impl TxyneApp {
         self.busy || self.keep_rx.is_some() || self.queue.iter().any(|d| d.status == DocStatus::Translating)
     }
 
+    /// A file is being read (OCR or text extraction).
+    fn reading(&self) -> bool {
+        self.queue.iter().any(|d| d.status == DocStatus::Reading)
+    }
+
     fn advance_queue(&mut self) {
         if !self.queue_auto {
             return;
@@ -1366,6 +1371,10 @@ impl TxyneApp {
         while let Ok(msg) = self.doc_rx.try_recv() {
             let id = msg.id;
             let mut translate_now = false;
+            // A read that was stopped (the row went back to Ready) is dropped when its result comes.
+            if self.queue.iter().any(|d| d.id == id && d.status != DocStatus::Reading) {
+                continue;
+            }
             if let Some(d) = self.queue.iter_mut().find(|d| d.id == id) {
                 translate_now = std::mem::take(&mut d.translate_after_read);
                 match msg.result {
@@ -1513,12 +1522,18 @@ impl TxyneApp {
             lang_combo(ui, "tgt", &mut self.tgt_choice, &tgt_auto, &self.cfg.favorite_langs.clone());
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.working() {
+                if self.working() || self.reading() {
                     if ui.button("⏹ Stop").clicked() {
                         self.cancel.store(true, Ordering::Relaxed);
                         self.keep_cancel.store(true, Ordering::Relaxed);
                         self.pic_cancel.store(true, Ordering::Relaxed);
                         self.queue_auto = false;
+                        // A file being read (OCR) goes back to Ready; its late result is dropped in poll_misc.
+                        for d in self.queue.iter_mut().filter(|d| d.status == DocStatus::Reading) {
+                            d.status = DocStatus::Ready;
+                            d.needs_read = true;
+                            d.translate_after_read = false;
+                        }
                     }
                     // A spinner asks for a repaint every frame; while a picture waits for the model, one a second is enough.
                     if crate::ocr::note().is_empty() {
@@ -1562,7 +1577,8 @@ impl TxyneApp {
             ui.vertical(|ui| {
                 ui.set_width(pane_w);
                 egui::Frame::group(ui.style()).show(ui, |ui| {
-                    egui::ScrollArea::vertical().id_salt("in").max_height(pane_h - 16.0).show(ui, |ui| {
+                    ui.set_min_height(pane_h - 16.0);
+                    egui::ScrollArea::vertical().id_salt("in").max_height(pane_h - 16.0).auto_shrink([false, false]).show(ui, |ui| {
                         if let Some(pt) = &pic {
                             ui.add(egui::Image::new(&pt.src).max_size(egui::vec2(ui.available_width(), pane_h - 24.0)));
                             return;
