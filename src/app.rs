@@ -3656,6 +3656,28 @@ fn read_areas_with_vision(
     Ok(lines)
 }
 
+/// Runs the text detector on its own thread, so Stop returns at once. The detector run itself cannot be
+/// interrupted: it finishes in the background and its result is dropped. A new run waits for it (the
+/// detector's session is locked while it runs), so two runs never overlap.
+fn find_boxes_stoppable(img: &image::RgbImage, cancel: &Arc<AtomicBool>) -> Result<Vec<[u32; 4]>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let img = img.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::ocr::find_boxes(&img).map_err(|e| format!("{e:#}")));
+    });
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(result) => return result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Cancelled".into());
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("the text detector stopped".into()),
+        }
+    }
+}
+
 fn translate_picture_image(img: image::RgbImage, cfg: &crate::config::Config, engine: &crate::engine::Engine, cancel: &Arc<AtomicBool>) -> Result<(Vec<u8>, String), String> {
     log::info!("picture: loaded {}x{}", img.width(), img.height());
     if cancel.load(Ordering::Relaxed) {
@@ -3664,7 +3686,9 @@ fn translate_picture_image(img: image::RgbImage, cfg: &crate::config::Config, en
     // The detector gives the positions; the OCR/Vision Model reads each area; if it fails or takes too long,
     // the built-in reader reads the picture instead. The translation model translates the result.
     crate::ocr::set_note("Finding text areas…");
-    let boxes = crate::ocr::find_boxes(&img).map_err(|e| format!("{e:#}"))?;
+    let detect_started = std::time::Instant::now();
+    let boxes = find_boxes_stoppable(&img, cancel)?;
+    log::info!("picture: detector took {:.2} s", detect_started.elapsed().as_secs_f32());
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
     }
