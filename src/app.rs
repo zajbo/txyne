@@ -3658,9 +3658,12 @@ struct KeepJob<'a> {
 impl KeepJob<'_> {
     fn run(&self, ctx: &egui::Context) -> Result<(), String> {
         let cfg = self.cfg;
+        // Each step before the translation reports itself, so the row never shows a bare "Translating…".
+        crate::ocr::set_note("Starting…");
         let (base, key, model) = match cfg.backend {
             Backend::Api => (cfg.api_url.clone(), cfg.api_key.clone(), cfg.api_model.clone()),
             Backend::Local => {
+                crate::ocr::set_note("Starting the model…");
                 self.engine.ensure_running(cfg).map_err(|e| e.to_string())?;
                 (Engine::base_url(cfg), String::new(), cfg.local_model.clone())
             }
@@ -3671,6 +3674,7 @@ impl KeepJob<'_> {
                 let all = lang::all();
                 let codes: Vec<&str> = all.iter().map(|l| l.0.as_str()).collect();
                 let sample: String = self.sample.chars().take(1500).collect();
+                crate::ocr::set_note("Detecting language…");
                 llm::detect_language(&base, &key, &model, &sample, &codes).unwrap_or_else(|_| self.hint.to_string())
             }
         };
@@ -3684,6 +3688,7 @@ impl KeepJob<'_> {
         if ext_of(self.source) == "pdf" && crate::babeldoc::ready() && crate::pdfkeep::has_text_layer(self.source) {
             log::info!("Save with format: PDF through BabelDOC ({src} -> {tgt}, endpoint {base}, model {model})");
             let lang_in = if src.is_empty() { cfg.source_lang.clone() } else { src.clone() };
+            crate::ocr::set_note("Starting BabelDOC…");
             let mut status = |text: &str| {
                 // The row shows the status, with the clock.
                 crate::ocr::set_note(text);
