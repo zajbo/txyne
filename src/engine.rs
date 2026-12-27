@@ -171,6 +171,7 @@ impl Engine {
                 anyhow::bail!("Cancelled");
             }
             if llm::health(root) {
+                crate::ocr::set_note("");
                 self.set_state(EngineState::Ready(model.to_string()));
                 return Ok(());
             }
@@ -291,14 +292,15 @@ fn clear_leftover() -> Result<(), String> {
         return Ok(());
     };
     // The server must still be the process Txyne started (pids get reused).
-    let same = matches!(process_info(server), Some((now_start, now_exe)) if now_start == s_start && now_exe.display().to_string() == f[2]);
+    // Pid plus start time identifies a process; the executable path can differ for scripts.
+    let same = matches!(process_info(server), Some((now_start, _)) if now_start == s_start);
     if !same {
         let _ = std::fs::remove_file(pid_path());
         return Ok(());
     }
     // A running Txyne that started it still uses it: leave it alone.
-    if let Some((owner_start, owner_exe)) = process_info(owner) {
-        if owner_start == o_start && owner_exe.display().to_string() == f[5] {
+    if let Some((owner_start, _)) = process_info(owner) {
+        if owner_start == o_start {
             return Err(format!(
                 "Another Txyne (pid {owner}) is still running llama-server (pid {server}). Close that Txyne first."
             ));

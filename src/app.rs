@@ -104,6 +104,8 @@ pub struct TxyneApp {
     read_stop: Arc<AtomicBool>,
     /// Reads started and not yet returned (a stopped read may still be ending).
     read_inflight: usize,
+    /// When the latest read started; the reading row shows its elapsed time.
+    read_started: Option<Instant>,
     md_cache: egui_commonmark::CommonMarkCache,
     /// "Translate all" is running: start the next pending document when one finishes.
     queue_auto: bool,
@@ -292,6 +294,7 @@ impl TxyneApp {
             src_image: None,
             read_stop: Arc::new(AtomicBool::new(false)),
             read_inflight: 0,
+            read_started: None,
             md_cache: egui_commonmark::CommonMarkCache::default(),
             queue_auto: false,
             doc_tx,
@@ -614,9 +617,12 @@ impl TxyneApp {
         let stop = Arc::new(AtomicBool::new(false));
         self.read_stop = stop.clone();
         self.read_inflight += 1;
+        self.read_started = Some(Instant::now());
         std::thread::spawn(move || {
             crate::llm::set_stop_flag(stop);
+            crate::ocr::set_note("");
             let result = read_document(&path, &cfg, &engine);
+            crate::ocr::set_note("");
             let _ = tx.send(DocRead { id, result });
             ctx.request_repaint();
         });
@@ -1396,6 +1402,9 @@ impl TxyneApp {
         }
         while let Ok(msg) = self.doc_rx.try_recv() {
             self.read_inflight = self.read_inflight.saturating_sub(1);
+            if self.read_inflight == 0 {
+                self.read_started = None;
+            }
             let id = msg.id;
             let mut translate_now = false;
             // A read that was stopped (the row went back to Ready) is dropped when its result comes.
@@ -2001,8 +2010,10 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                                         "Reading…".to_string()
                                     };
                                     ui.label(RichText::new(label).weak().small());
-                                    if crate::ocr::note().is_empty() {
-                                        ui.spinner();
+                                    // Always a spinner and the time, so a read never looks idle.
+                                    ui.spinner();
+                                    if let Some(t) = self.read_started {
+                                        ui.label(RichText::new(format!("{} s", t.elapsed().as_secs())).weak().small());
                                     }
                                 }
                                 DocStatus::ReadFailed(e) | DocStatus::TranslateFailed(e) => {
