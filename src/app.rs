@@ -92,6 +92,10 @@ pub struct TxyneApp {
     /// Extension of the file the current translation came from; decides how Preview shows it.
     output_ext: String,
     show_preview: bool,
+    /// A finished row is shown while another file runs (its panes read from the queue, not the live fields).
+    peeking: bool,
+    /// Whether a job was running at the last frame; used to end peeking when the queue stops.
+    was_working: bool,
     md_cache: egui_commonmark::CommonMarkCache,
     /// "Translate all" is running: start the next pending document when one finishes.
     queue_auto: bool,
@@ -274,6 +278,8 @@ impl TxyneApp {
             selected: None,
             output_ext: String::new(),
             show_preview: false,
+            peeking: false,
+            was_working: false,
             md_cache: egui_commonmark::CommonMarkCache::default(),
             queue_auto: false,
             doc_tx,
@@ -776,7 +782,23 @@ impl TxyneApp {
 
     /// Shows a queue item: its text in the input pane and its translation (if any) in the output pane.
     fn select_queue_item(&mut self, i: usize) {
-        if self.working() || i >= self.queue.len() {
+        if i >= self.queue.len() {
+            return;
+        }
+        if self.working() {
+            // While a file runs, a finished row can be shown beside it, and the running row shows its live progress.
+            // The running translation's own fields are left alone.
+            match self.queue[i].status {
+                DocStatus::Done => {
+                    self.selected = Some(i);
+                    self.peeking = true;
+                }
+                DocStatus::Translating => {
+                    self.selected = Some(i);
+                    self.peeking = false;
+                }
+                _ => {}
+            }
             return;
         }
         let d = &self.queue[i];
@@ -795,7 +817,10 @@ impl TxyneApp {
             return;
         }
         let ctx = self.ctx.clone();
-        self.selected = Some(i);
+        // A finished row the user is looking at stays on screen while the next file runs.
+        if !self.peeking {
+            self.selected = Some(i);
+        }
         self.sync_picture_mode(&ctx, i);
         if self.queue[i].picture_mode {
             let id = self.queue[i].id;
@@ -871,10 +896,12 @@ impl TxyneApp {
             return;
         }
         let mut open = true;
-        let ext = self.output_ext.clone();
-        let text = self.output.clone();
-        let stem = self
-            .doc_name
+        // A finished row shown while another file runs previews its own name and translation.
+        let (ext, text, name) = match self.peek_row() {
+            Some(d) => (output_ext_for(&d.name), d.output.clone(), Some(d.name.clone())),
+            None => (self.output_ext.clone(), self.output.clone(), self.doc_name.clone()),
+        };
+        let stem = name
             .as_deref()
             .and_then(|n| std::path::Path::new(n).file_stem())
             .map(|s| s.to_string_lossy().into_owned())
@@ -926,6 +953,41 @@ impl TxyneApp {
             "Translating…"
         } else {
             "Press Translate. The translation appears here."
+        }
+    }
+
+    /// The finished row shown while another file runs, if the user picked one.
+    fn peek_index(&self) -> Option<usize> {
+        if !self.working() || !self.peeking {
+            return None;
+        }
+        self.selected.filter(|&i| self.queue.get(i).is_some_and(|d| d.status == DocStatus::Done))
+    }
+
+    fn peek_row(&self) -> Option<&QueuedDoc> {
+        self.peek_index().and_then(|i| self.queue.get(i))
+    }
+
+    /// The translation the output pane shows: the peeked row's, or the live one.
+    fn shown_output(&self) -> &str {
+        match self.peek_row() {
+            Some(d) => d.output.as_str(),
+            None => self.output.as_str(),
+        }
+    }
+
+    /// Saves queue item `i` as its own file: a picture as PNG, a file in its own format, or its text.
+    fn save_queue_item(&mut self, i: usize) {
+        let d = &self.queue[i];
+        let result = if let Some(png) = d.picture.clone() {
+            save_picture(&d.source, &png, &d.target)
+        } else if let Some(made) = d.kept.clone() {
+            Self::save_made_file(&d.source, &made)
+        } else {
+            save_translation(&d.source, &d.output, &d.target)
+        };
+        if let Err(e) = result {
+            self.error = Some(e);
         }
     }
 
@@ -1505,6 +1567,17 @@ impl TxyneApp {
                             crate::pdfview::show(ui, view, pane_w - 24.0);
                             return;
                         }
+                        // A finished row shown while another file runs: its text, read-only.
+                        if let Some(d) = self.peek_row() {
+                            let mut shown = d.text.as_str();
+                            ui.add(
+                                egui::TextEdit::multiline(&mut shown)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(((pane_h - 20.0) / 18.0) as usize)
+                                    .frame(egui::Frame::NONE),
+                            );
+                            return;
+                        }
                         let te = egui::TextEdit::multiline(&mut self.input)
                             .hint_text("Type, paste, or click 🎤 and speak…")
                             .desired_width(f32::INFINITY)
@@ -1578,14 +1651,14 @@ impl TxyneApp {
                             crate::pdfview::show(ui, view, pane_w - 24.0);
                             return;
                         }
-                        if self.pdf_src.is_some() && self.output.is_empty() {
+                        if self.pdf_src.is_some() && self.shown_output().is_empty() {
                             ui.label(RichText::new(self.pane_hint()).weak());
                             return;
                         }
                         if self.selected.and_then(|i| self.queue.get(i)).is_some_and(|d| d.kept.is_some()) {
                             ui.label(RichText::new("Translated in the file's own format. Save translation writes it.").weak().small());
                         }
-                        let mut shown = self.output.as_str();
+                        let mut shown: &str = self.shown_output();
                         let te = egui::TextEdit::multiline(&mut shown)
                             .hint_text(self.pane_hint())
                             .desired_width(f32::INFINITY)
@@ -1606,12 +1679,13 @@ impl TxyneApp {
                         ui.label(RichText::new(text.as_str()).weak().small());
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(!self.output.is_empty(), egui::Button::new("📋 Copy")).clicked() {
-                            ui.ctx().copy_text(self.output.clone());
+                        let shown_text = self.shown_output().to_string();
+                        if ui.add_enabled(!shown_text.is_empty(), egui::Button::new("📋 Copy")).clicked() {
+                            ui.ctx().copy_text(shown_text.clone());
                         }
                         // A finished file or picture row is previewed in its own program; text uses the Preview window.
                         let has_file = self.selected_result_row().is_some();
-                        if ui.add_enabled(has_file || !self.output.is_empty(), egui::Button::new("Preview")).clicked() {
+                        if ui.add_enabled(has_file || !shown_text.is_empty(), egui::Button::new("Preview")).clicked() {
                             if has_file {
                                 if let Err(e) = self.open_result_preview() {
                                     self.error = Some(e);
@@ -1631,6 +1705,12 @@ impl TxyneApp {
                                 if let Err(e) = save_picture(&src, &png, &tgt) {
                                     self.error = Some(e);
                                 }
+                            }
+                        } else if let Some(i) = self.peek_index() {
+                            // A finished row shown while another file runs: its own translation is saved.
+                            let has_out = self.queue[i].kept.is_some() || !self.queue[i].output.is_empty();
+                            if ui.add_enabled(has_out, egui::Button::new("Save translation")).clicked() {
+                                self.save_queue_item(i);
                             }
                         } else if self.queue.len() <= 1 && ui.add_enabled(!self.output.is_empty(), egui::Button::new("Save as text")).clicked() {
                             // Save as text beside Preview when only one document (or typed text) is translated.
@@ -1915,29 +1995,7 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                 let text = self.queue[i].output.clone();
                 ui.ctx().copy_text(text);
             }
-            Some((i, QueueAction::Save)) if self.queue[i].picture.is_some() => {
-                let d = &self.queue[i];
-                let (source, png, target) = (d.source.clone(), d.picture.clone().unwrap_or_default(), d.target.clone());
-                if let Err(e) = save_picture(&source, &png, &target) {
-                    self.error = Some(e);
-                }
-            }
-            Some((i, QueueAction::Save)) if self.queue[i].kept.is_some() => {
-                let (source, made) = (self.queue[i].source.clone(), self.queue[i].kept.clone().unwrap_or_default());
-                if let Err(e) = Self::save_made_file(&source, &made) {
-                    self.error = Some(e);
-                }
-            }
-            Some((i, QueueAction::Save)) => {
-                let (source, text, target) = (
-                    self.queue[i].source.clone(),
-                    self.queue[i].output.clone(),
-                    self.queue[i].target.clone(),
-                );
-                if let Err(e) = save_translation(&source, &text, &target) {
-                    self.error = Some(e);
-                }
-            }
+            Some((i, QueueAction::Save)) => self.save_queue_item(i),
             Some((i, QueueAction::Select)) => self.select_queue_item(i),
             Some((i, QueueAction::Remove)) => {
                 self.queue.remove(i);
@@ -3152,6 +3210,15 @@ impl eframe::App for TxyneApp {
         self.handle_events();
         self.poll_translation();
         self.poll_misc();
+        // When the last running file ends, the panes show the selected row, with its own text and translation.
+        let working_now = self.working();
+        if self.was_working && !working_now {
+            self.peeking = false;
+            if let Some(i) = self.selected.filter(|&i| self.queue.get(i).is_some_and(|d| d.status == DocStatus::Done)) {
+                self.select_queue_item(i);
+            }
+        }
+        self.was_working = working_now;
         self.refresh_resources();
         ctx.set_theme(match self.cfg.theme.as_str() {
             "light" => egui::ThemePreference::Light,
