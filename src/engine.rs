@@ -79,6 +79,10 @@ impl Engine {
         }
         let sig = format!("{}|{}|{}|{:?}|{}", cfg.local_model, cfg.ctx_size, cfg.threads, cfg.engine_variant, cfg.mmproj_file);
         let root = format!("http://127.0.0.1:{}", cfg.port);
+        // A job that was stopped before the model is started does not start it.
+        if crate::llm::stop_requested() {
+            anyhow::bail!("Cancelled");
+        }
 
         let mut inner = self.inner.lock().unwrap();
         inner.last_used = Instant::now();
@@ -131,9 +135,14 @@ impl Engine {
 
     fn wait_ready(&self, root: &str, model: &str) -> anyhow::Result<()> {
         let t = Instant::now();
+        crate::ocr::set_note("Loading the model…");
         // Large models on slow CPUs and disks can take many minutes to load. The loop still stops
         // at once when llama-server exits, so a long limit only matters when loading is slow.
+        // A stopped job leaves the loop at once too; the server keeps loading for the next job.
         while t.elapsed() < Duration::from_secs(1800) {
+            if crate::llm::stop_requested() {
+                anyhow::bail!("Cancelled");
+            }
             if llm::health(root) {
                 self.set_state(EngineState::Ready(model.to_string()));
                 return Ok(());

@@ -263,7 +263,7 @@ pub fn complete(
     user: &str,
     temperature: f32,
 ) -> anyhow::Result<String> {
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "model": if model.is_empty() { "default" } else { model },
         "stream": false,
         "temperature": temperature,
@@ -272,20 +272,7 @@ pub fn complete(
             {"role": "user", "content": user},
         ],
     });
-    let mut r = agent()
-        .post(join(base_url, "chat/completions"))
-        .header("Content-Type", "application/json");
-    if !api_key.is_empty() {
-        r = r.header("Authorization", format!("Bearer {api_key}"));
-    }
-    let mut resp = r.send_json(&body)?;
-    if resp.status().as_u16() >= 400 {
-        let code = resp.status().as_u16();
-        let text = resp.body_mut().read_to_string().unwrap_or_default();
-        anyhow::bail!("HTTP {code}: {}", text.chars().take(400).collect::<String>());
-    }
-    let v: serde_json::Value = resp.body_mut().read_json()?;
-    let answer = v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
+    let answer = chat_answer(base_url, api_key, &mut body)?;
     if answer.contains("<think>") && !answer.contains("</think>") {
         anyhow::bail!("model did not finish its answer");
     }
@@ -325,6 +312,61 @@ pub fn set_stop_flag(flag: Arc<AtomicBool>) {
 
 fn stop_flag() -> Option<Arc<AtomicBool>> {
     STOP.with(|s| s.borrow().clone())
+}
+
+/// True when the job on this thread has been stopped. Long waits (starting the model) check it.
+pub fn stop_requested() -> bool {
+    stop_flag().is_some_and(|f| f.load(Ordering::Relaxed))
+}
+
+/// Sends a chat request and returns the answer text. On a thread with a stop flag the answer is streamed,
+/// and the connection is dropped as soon as the flag is set, so the server stops generating.
+fn chat_answer(base_url: &str, api_key: &str, body: &mut serde_json::Value) -> anyhow::Result<String> {
+    use std::io::Read as _;
+    let stop = stop_flag();
+    if stop.is_some() {
+        body["stream"] = serde_json::json!(true);
+    }
+    let mut r = agent()
+        .post(join(base_url, "chat/completions"))
+        .header("Content-Type", "application/json");
+    if !api_key.is_empty() {
+        r = r.header("Authorization", format!("Bearer {api_key}"));
+    }
+    let mut resp = r.send_json(&*body)?;
+    if resp.status().as_u16() >= 400 {
+        let code = resp.status().as_u16();
+        let mut text = String::new();
+        resp.body_mut().with_config().limit(u64::MAX).reader().read_to_string(&mut text).ok();
+        anyhow::bail!("HTTP {code}: {}", text.chars().take(400).collect::<String>());
+    }
+    match stop {
+        Some(stop) => {
+            let reader = std::io::BufReader::new(resp.body_mut().with_config().limit(u64::MAX).reader());
+            let mut out = String::new();
+            for line in reader.lines() {
+                if stop.load(Ordering::Relaxed) {
+                    // Leaving the loop drops the response, which closes the connection.
+                    anyhow::bail!("Cancelled");
+                }
+                let line = line?;
+                let Some(data) = line.strip_prefix("data:") else { continue };
+                let data = data.trim();
+                if data == "[DONE]" {
+                    break;
+                }
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else { continue };
+                if let Some(t) = v["choices"][0]["delta"]["content"].as_str() {
+                    out.push_str(t);
+                }
+            }
+            Ok(out)
+        }
+        None => {
+            let v: serde_json::Value = resp.body_mut().read_json()?;
+            Ok(v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string())
+        }
+    }
 }
 
 /// Reads the text in an image with a vision model (OCR). One request; streamed only when a stop flag is set.
@@ -463,7 +505,7 @@ pub fn detect_language(
     allowed: &[&str],
 ) -> anyhow::Result<String> {
     let sample: String = text.chars().take(600).collect();
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "model": if model.is_empty() { "default" } else { model },
         "stream": false,
         "temperature": 0.0,
@@ -476,18 +518,8 @@ pub fn detect_language(
             {"role": "user", "content": sample},
         ],
     });
-    let mut r = agent()
-        .post(join(base_url, "chat/completions"))
-        .header("Content-Type", "application/json");
-    if !api_key.is_empty() {
-        r = r.header("Authorization", format!("Bearer {api_key}"));
-    }
-    let mut resp = r.send_json(&body)?;
-    if resp.status().as_u16() >= 400 {
-        anyhow::bail!("HTTP {}", resp.status().as_u16());
-    }
-    let v: serde_json::Value = resp.body_mut().read_json()?;
-    let answer = v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_lowercase();
+
+    let answer = chat_answer(base_url, api_key, &mut body)?.to_lowercase();
     // A reasoning block that was cut off before its end holds no answer.
     if answer.contains("<think>") && !answer.contains("</think>") {
         anyhow::bail!("model did not finish its answer");
