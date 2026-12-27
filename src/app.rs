@@ -798,17 +798,8 @@ impl TxyneApp {
         if self.working() {
             // While a file runs, a finished row can be shown beside it, and the running row shows its live progress.
             // The running translation's own fields are left alone.
-            match self.queue[i].status {
-                DocStatus::Done => {
-                    self.selected = Some(i);
-                    self.peeking = true;
-                }
-                DocStatus::Translating => {
-                    self.selected = Some(i);
-                    self.peeking = false;
-                }
-                _ => {}
-            }
+            self.selected = Some(i);
+            self.peeking = self.queue[i].status != DocStatus::Translating;
             return;
         }
         let d = &self.queue[i];
@@ -976,7 +967,7 @@ impl TxyneApp {
         if !self.working() || !self.peeking {
             return None;
         }
-        self.selected.filter(|&i| self.queue.get(i).is_some_and(|d| d.status == DocStatus::Done))
+        self.selected.filter(|&i| self.queue.get(i).is_some_and(|d| d.status != DocStatus::Translating))
     }
 
     fn peek_row(&self) -> Option<&QueuedDoc> {
@@ -3268,7 +3259,7 @@ impl eframe::App for TxyneApp {
         let working_now = self.working();
         if self.was_working && !working_now {
             self.peeking = false;
-            if let Some(i) = self.selected.filter(|&i| self.queue.get(i).is_some_and(|d| d.status == DocStatus::Done)) {
+            if let Some(i) = self.selected.filter(|&i| i < self.queue.len()) {
                 self.select_queue_item(i);
             }
         }

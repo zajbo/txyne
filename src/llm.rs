@@ -410,7 +410,7 @@ pub fn read_image_limited(
         for line in reader.lines() {
             if stop.load(Ordering::Relaxed) {
                 // Leaving the loop drops the response, which closes the connection.
-                anyhow::bail!("Stopped");
+                anyhow::bail!("Cancelled");
             }
             let line = line?;
             let Some(data) = line.strip_prefix("data:") else { continue };
