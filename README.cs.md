@@ -19,7 +19,7 @@
 
 * **Text:** napište, vložte nebo nadiktujte a stiskněte **Ctrl+Enter**. Nebo označte text v jakémkoli programu a stiskněte **Ctrl+Alt+T**.
 * **Dokumenty:** přetáhněte DOCX, ODT, EPUB, PDF, HTML, SRT/VTT a další.
-* **Zachování rozložení:** zaškrtněte **Keep formatting in translated pictures**. Obrázky a naskenované PDF si zachovají vzhled, mění se jen text.
+* **Zachování rozložení:** zaškrtněte **Keep formatting in translated pictures**. Obrázky a naskenovaná PDF si zachovají vzhled a mění se jen text: malý vestavěný detektor najde text, váš model OCR/Vision ho přečte a překladový model ho přeloží. PDF s textovou vrstvou se překládá jako text, takže text uvnitř jeho obrázků zatím nepřekládá.
 * **Přeložit vše:** přetáhněte více souborů a stiskněte **Translate all**. Překládají se postupně jeden po druhém.
 
 ## Jak začít
