@@ -89,6 +89,8 @@ Unit tests: `cargo test`. Lint: `cargo clippy`. Keep new code free of warnings.
 
 ## Decisions already taken (do not change without asking the owner)
 
+- **PDFs with text keep their pictures untranslated.** A PDF with a text layer is translated as text, and the pictures inside it are not read. This is intended: the user can cut a picture out and translate it on its own. A scanned PDF (every page is a picture) is translated page by page. Do not treat the untranslated pictures in a text PDF as a bug.
+
 - **One job at a time.** While any job runs (translation, file read, picture job, file-format job), every way to start work is blocked: Translate, Translate all, Ctrl+Enter, the hotkey, drop and paste. The top button is Stop. New entry points must use the same check (`working()` in `src/app.rs`). Clicking Translate on a second file does not queue it.
 
 - **UI language is English.** Docs are English. The Czech versions are `README.cs.md`, `docs/BUILD.cs.md` and `docs/BRANDING.cs.md`. Keep each Czech file matching its English one.
@@ -111,7 +113,6 @@ Unit tests: `cargo test`. Lint: `cargo clippy`. Keep new code free of warnings.
 
 - **Picture translation shows no progress** during the translation step. The text of all areas goes to the model in chunks of up to 3000 characters (`CHUNK_CHARS` in `src/llm.rs`), one request after another. The label is "Translating the text…" with the job's elapsed time, which covers the whole file, not the step. A "chunk k of N" counter is planned for the next version.
 
-- **Mixed PDFs:** a PDF with a text layer is translated as text. The text inside its pictures is not translated, and no warning is shown.
 - **Voice:** "no speech recognised" was reported on some machines with an earlier model. Confirm on a real Windows machine.
 - **Model downloads** from the Hugging Face CDN cannot be tested in sandboxes that block it.
 
