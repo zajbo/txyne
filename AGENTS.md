@@ -4,7 +4,7 @@ Guide for AI agents and developers working on Txyne. Facts here were checked aga
 
 ## What Txyne is
 
-Txyne is a Windows desktop translator. It is one `txyne.exe` with no installer. It is written in Rust (2024 edition) with `egui`/`eframe` (glow) for the UI.
+Txyne is a Windows desktop translator. It is one `txyne-<version>.exe` with no installer. It is written in Rust (2024 edition) with `egui`/`eframe` (glow) for the UI.
 
 - **Text:** select text in any program and press Ctrl+Alt+T, or type or paste text and press Ctrl+Enter.
 - **Backends:** `Backend::Local` downloads the llama.cpp `llama-server` and runs a GGUF model. `Backend::Api` uses any OpenAI-compatible endpoint.
@@ -51,6 +51,8 @@ docs/            user and developer docs
 
 Config, models and engine data live in `%LOCALAPPDATA%\Txyne`. The models folder can be changed with `models_dir`.
 
+The engine writes llama-server's own stderr to `engine\llama-server.log` and its pid, the Txyne that started it, and its settings to `engine\llama-server.pid`. When llama-server exits, the last lines of that log go to `txyne.log`. A server left by a Txyne that has gone is stopped at the next start. A server still used by another running Txyne is left alone, and the app says so. The build commit is logged at startup.
+
 ## Build and test
 
 Native build on Windows:
@@ -75,9 +77,9 @@ Unit tests: `cargo test`. Lint: `cargo clippy`. Keep new code free of warnings.
 ## Release flow
 
 - The workflow is `.github/workflows/build.yml`, on `windows-latest`. It runs on a tag `v*` or from the Actions tab (*Run workflow*).
-- A tag run attaches `txyne.exe` and a zip to the GitHub Release.
+- The workflow writes `txyne-<version>.exe` and `txyne-<version>-win64.zip`, with the version taken from `Cargo.toml`. A tag run attaches both to the GitHub Release.
 - Bump `version` in `Cargo.toml` before tagging.
-- **Updater contract:** `update.rs` reads `releases/latest` on `zajbo/txyne` and looks for an asset named exactly `txyne.exe`. Renaming it breaks the update button.
+- **Updater contract:** `update.rs` reads `releases/latest` on `zajbo/txyne` and looks for an asset whose name starts with `txyne-` and ends with `.exe` (`txyne-<version>.exe`). Renaming it breaks the update button. Older builds named the file `txyne.exe` and are not supported by the new updater.
 
 ## Branding
 
@@ -86,6 +88,8 @@ Unit tests: `cargo test`. Lint: `cargo clippy`. Keep new code free of warnings.
 - The window, taskbar and tray icon always show the Txyne "T". The brand logo appears only in the tab bar.
 
 ## Decisions already taken (do not change without asking the owner)
+
+- **One job at a time.** While any job runs (translation, file read, picture job, file-format job), every way to start work is blocked: Translate, Translate all, Ctrl+Enter, the hotkey, drop and paste. The top button is Stop. New entry points must use the same check (`working()` in `src/app.rs`). Clicking Translate on a second file does not queue it.
 
 - **UI language is English.** Docs are English, except `README.cs.md`, which is the Czech README. Keep both READMEs matching.
 - **App description** is the one in `brand.rs`. Do not call the app a universal translator.
@@ -103,7 +107,9 @@ Unit tests: `cargo test`. Lint: `cargo clippy`. Keep new code free of warnings.
 - Check facts in the code before writing them into docs. Do not copy numbers or model names from memory.
 - Do not add a dependency without a reason; the binary is meant to stay small.
 
-## Known open issues (as of 0.7.0)
+## Known open issues (as of 0.7.1)
+
+- **Picture translation shows no progress** during the translation step. The text of all areas goes to the model in chunks of up to 3000 characters (`CHUNK_CHARS` in `src/llm.rs`), one request after another. The label is "Translating the text…" with the job's elapsed time, which covers the whole file, not the step. A "chunk k of N" counter is planned for the next version.
 
 - **Mixed PDFs:** a PDF with a text layer is translated as text. The text inside its pictures is not translated, and no warning is shown.
 - **Voice:** "no speech recognised" was reported on some machines with an earlier model. Confirm on a real Windows machine.
