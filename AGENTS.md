@@ -91,7 +91,7 @@ Unit tests: `cargo test`. Lint: `cargo clippy`. Keep new code free of warnings.
 
 - **One job at a time.** While any job runs (translation, file read, picture job, file-format job), every way to start work is blocked: Translate, Translate all, Ctrl+Enter, the hotkey, drop and paste. The top button is Stop. New entry points must use the same check (`working()` in `src/app.rs`). Clicking Translate on a second file does not queue it.
 
-- **UI language is English.** Docs are English, except `README.cs.md`, which is the Czech README. Keep both READMEs matching.
+- **UI language is English.** Docs are English. The Czech versions are `README.cs.md`, `docs/BUILD.cs.md` and `docs/BRANDING.cs.md`. Keep each Czech file matching its English one.
 - **App description** is the one in `brand.rs`. Do not call the app a universal translator.
 - **About:** one update button per component.
 - **Radio buttons** are stacked vertically. **Sections** in settings use the `section()` helper with a horizontal rule.
