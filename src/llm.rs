@@ -161,9 +161,15 @@ pub fn translate_chunks(
 ) {
     let mut tokens = 0u64;
     let mut tps = 0.0;
-    for (k, chunk) in split_chunks(text, CHUNK_CHARS).into_iter().enumerate() {
+    let chunks = split_chunks(text, CHUNK_CHARS);
+    let parts = chunks.len();
+    for (k, chunk) in chunks.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             break;
+        }
+        // Only a long text has parts; the row shows "part k of N" for it.
+        if parts > 1 {
+            crate::ocr::set_note(&format!("Part {} of {parts}", k + 1));
         }
         if k > 0 {
             let _ = tx.send(LlmEvent::Token("\n\n".into()));
@@ -183,12 +189,14 @@ pub fn translate_chunks(
                 tokens += piece_tokens;
             }
             Err(e) => {
+                crate::ocr::set_note("");
                 let _ = tx.send(LlmEvent::Error(e.to_string()));
                 wake();
                 return;
             }
         }
     }
+    crate::ocr::set_note("");
     let _ = tx.send(LlmEvent::Done { tokens_per_sec: tps, tokens });
     wake();
 }

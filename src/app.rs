@@ -2031,7 +2031,9 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                                     } else {
                                         note
                                     };
-                                    let label = match crate::ocr::elapsed() {
+                                    // A picture job has its own clock; a text translation counts from its start.
+                                    let elapsed = crate::ocr::elapsed().or_else(|| self.trans_started.map(|t| t.elapsed()));
+                                    let label = match elapsed {
                                         Some(d) => format!("{base} · {}", crate::ocr::clock_text(d)),
                                         None => base,
                                     };
@@ -3370,7 +3372,7 @@ impl eframe::App for TxyneApp {
             }
         }
         // Periodic refresh for status bar / keep-alive. While a picture waits for the model, one frame a second is enough.
-        let slow_wait = !crate::ocr::note().is_empty() || crate::ocr::elapsed().is_some();
+        let slow_wait = self.busy || !crate::ocr::note().is_empty() || crate::ocr::elapsed().is_some();
         ctx.request_repaint_after(Duration::from_secs(if slow_wait { 1 } else { 2 }));
     }
 
