@@ -25,8 +25,8 @@
 ## Getting started
 
 1. On the Releases page, download the file that starts with `txyne-` and ends with `.exe`, for example `txyne-0.7.1.exe`. Double-click it. No installer is needed.
-2. Open **Settings** and click **⬇ Install engine**. The engine runs the translation model.
-3. Open **Models** and download one model.
+2. Open **Settings** and click **⬇ Install engine**. The engine is a small helper program that does the translating on your computer. You install it once.
+3. Open **Models**. A model is the large file that knows how to translate. The box **Download any model from Hugging Face** already holds a good one, `tencent/Hy-MT3-7B-GGUF:Q4_K_M`. Click **⬇ Download**. The file is about 5 GB, so check you have that much free disk space and expect a wait. When it is ready, Txyne uses it if it is the first model. Otherwise, click **Use** next to it in the list.
 4. Type text or drop a file in, then press **Translate**.
 
 ## Good to know

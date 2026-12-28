@@ -25,8 +25,8 @@
 ## Jak začít
 
 1. Na stránce Releases stáhněte soubor, jehož název začíná na `txyne-` a končí na `.exe`, například `txyne-0.7.1.exe`. Dvakrát na něj klikněte. Instalátor není potřeba.
-2. Otevřete **Settings** a klikněte na **⬇ Install engine**. Engine spouští překladový model.
-3. Otevřete **Models** a stáhněte jeden model.
+2. Otevřete **Settings** a klikněte na **⬇ Install engine**. Engine je malý pomocný program, který na vašem počítači provádí překlad. Stačí ho nainstalovat jednou.
+3. Otevřete **Models**. Model je velký soubor, který umí překládat. Pole **Download any model from Hugging Face** už obsahuje dobrý model: `tencent/Hy-MT3-7B-GGUF:Q4_K_M`. Klikněte na **⬇ Download**. Soubor má asi 5 GB, zkontrolujte tedy, že máte volné místo na disku, a počítejte s čekáním. Až se stáhne, Txyne ho použije, pokud je první. Jinak u něj v seznamu klikněte na **Use**.
 4. Napište text nebo přetáhněte soubor a stiskněte **Translate**.
 
 ## Dobré vědět
