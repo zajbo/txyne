@@ -1164,7 +1164,7 @@ impl TxyneApp {
                 temperature: cfg.temperature,
             };
             let c2 = ctx.clone();
-            llm::translate_chunks(template, &text, tx, cancel, move || c2.request_repaint());
+            llm::translate_chunks(template, &text, tx, cancel, move || c2.request_repaint(), true);
             engine.touch();
         });
     }
@@ -3766,7 +3766,7 @@ fn translate_picture_image(img: image::RgbImage, cfg: &crate::config::Config, en
     let translate = |numbered: &str| -> anyhow::Result<String> {
         let (tx, rx) = channel::<LlmEvent>();
         crate::ocr::set_note("Translating the text…");
-        llm::translate_chunks(template.clone(), numbered, tx, cancel.clone(), || {});
+        llm::translate_chunks(template.clone(), numbered, tx, cancel.clone(), || {}, false);
         let mut out = String::new();
         for ev in rx.try_iter() {
             match ev {

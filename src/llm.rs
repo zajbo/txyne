@@ -45,7 +45,9 @@ fn run(
     cancel: &AtomicBool,
     wake: &dyn Fn(),
     finish: bool,
+    on_out: &dyn Fn(usize),
 ) -> anyhow::Result<(f64, u64)> {
+    let mut streamed = 0usize;
     let body = serde_json::json!({
         "model": if req.model.is_empty() { "default" } else { req.model.as_str() },
         "stream": true,
@@ -131,6 +133,8 @@ fn run(
             }
         }
         if !out.is_empty() {
+            streamed += out.chars().count();
+            on_out(streamed);
             let _ = tx.send(LlmEvent::Token(out));
             wake();
         }
@@ -158,17 +162,31 @@ pub fn translate_chunks(
     tx: Sender<LlmEvent>,
     cancel: Arc<AtomicBool>,
     wake: impl Fn() + Clone,
+    progress: bool,
 ) {
     let mut tokens = 0u64;
     let mut tps = 0.0;
     let chunks = split_chunks(text, CHUNK_CHARS);
     let parts = chunks.len();
+    // With progress (the text route, keep formatting off) the row shows an approximate percent
+    // of this file: finished source text plus the output streamed for the current part.
+    // It never goes back and stays below 100 until the job is done.
+    let total: usize = chunks.iter().map(|c| c.chars().count()).sum::<usize>().max(1);
+    let done_chars = std::cell::Cell::new(0usize);
+    let shown = std::cell::Cell::new(0usize);
+    let note_for = |k: usize, pct: usize| -> String {
+        let part = if parts > 1 { format!(" · part {} of {parts}", k + 1) } else { String::new() };
+        format!("Translating ~{pct}%{part}")
+    };
     for (k, chunk) in chunks.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        // Only a long text has parts; the row shows "part k of N" for it.
-        if parts > 1 {
+        let chunk_len = chunk.chars().count().max(1);
+        if progress {
+            crate::ocr::set_note(&note_for(k, shown.get()));
+        } else if parts > 1 {
+            // Only a long text has parts; the row shows "part k of N" for it.
             crate::ocr::set_note(&format!("Part {} of {parts}", k + 1));
         }
         if k > 0 {
@@ -183,10 +201,22 @@ pub fn translate_chunks(
             user: chunk,
             temperature: template.temperature,
         };
-        match run(&req, &tx, &cancel, &wake, false) {
+        let on_out = |streamed: usize| {
+            if !progress {
+                return;
+            }
+            // The output is not yet known in full, so a part counts as at most 95% until it ends.
+            let frac = (streamed as f64 / chunk_len as f64).min(0.95);
+            let pct = ((done_chars.get() as f64 + frac * chunk_len as f64) * 100.0 / total as f64) as usize;
+            let pct = pct.clamp(shown.get(), 99);
+            shown.set(pct);
+            crate::ocr::set_note(&note_for(k, pct));
+        };
+        match run(&req, &tx, &cancel, &wake, false, &on_out) {
             Ok((piece_tps, piece_tokens)) => {
                 tps = piece_tps;
                 tokens += piece_tokens;
+                done_chars.set(done_chars.get() + chunk_len);
             }
             Err(e) => {
                 crate::ocr::set_note("");
@@ -654,7 +684,7 @@ mod stream_tests {
             temperature: 0.0,
         };
         let (tx, rx) = channel();
-        translate_chunks(template, &text, tx, Arc::new(AtomicBool::new(false)), || {});
+        translate_chunks(template, &text, tx, Arc::new(AtomicBool::new(false)), || {}, false);
         let mut out = String::new();
         let mut done = false;
         for ev in rx.try_iter() {
