@@ -26,7 +26,7 @@
 
 1. Na stránce Releases stáhněte soubor, jehož název začíná na `txyne-` a končí na `.exe`, například `txyne-0.7.1.exe`. Dvakrát na něj klikněte. Instalátor není potřeba.
 2. Otevřete **Settings** a klikněte na **⬇ Install engine**. Engine je malý pomocný program, který na vašem počítači provádí překlad. Stačí ho nainstalovat jednou.
-3. Otevřete **Models**. Model je velký soubor, který umí překládat. Pole **Download any model from Hugging Face** už obsahuje dobrý model: `tencent/Hy-MT3-7B-GGUF:Q4_K_M`. Klikněte na **⬇ Download**. Soubor má asi 5 GB, zkontrolujte tedy, že máte volné místo na disku, a počítejte s čekáním. Až se stáhne, Txyne ho použije, pokud je první. Jinak u něj v seznamu klikněte na **Use**.
+3. Otevřete **Models**. Model je velký soubor, který umí překládat. Pole **Download any model from Hugging Face** už obsahuje dobrý model: `tencent/Hy-MT3-7B-GGUF:Q4_K_M`. Klikněte na **⬇ Download**. Soubor má asi 5 GB, zkontrolujte tedy, že máte volné místo na disku, a počítejte s čekáním. Až se stáhne, Txyne ho použije sám, pokud zatím žádný model nemáte. Jinak u něj v seznamu klikněte na **Use**.
 4. Napište text nebo přetáhněte soubor a stiskněte **Translate**.
 
 ## Volitelné doplňky
@@ -38,7 +38,7 @@
 
 | Co | K čemu je to | Velikost | Potřeba pro |
 |---|---|---|---|
-| Program Txyne | samotná aplikace | 18 MB ke stažení (ZIP), 29 MB jako EXE | vše |
+| Program Txyne | samotná aplikace | 29 MB (EXE) | vše |
 | Engine | spouští modely | 28 MB ke stažení (ZIP) | vše |
 | Překladový model (Hy-MT3 7B) | překládá text | 5,2 GB | vše |
 | Model pro obrázky (Ornith 9B, s projektorem) | čte text z obrázků a skenů | 6,7 GB | obrázky a skeny |

@@ -26,7 +26,7 @@
 
 1. On the Releases page, download the file that starts with `txyne-` and ends with `.exe`, for example `txyne-0.7.1.exe`. Double-click it. No installer is needed.
 2. Open **Settings** and click **⬇ Install engine**. The engine is a small helper program that does the translating on your computer. You install it once.
-3. Open **Models**. A model is the large file that knows how to translate. The box **Download any model from Hugging Face** already holds a good one, `tencent/Hy-MT3-7B-GGUF:Q4_K_M`. Click **⬇ Download**. The file is about 5 GB, so check you have that much free disk space and expect a wait. When it is ready, Txyne uses it if it is the first model. Otherwise, click **Use** next to it in the list.
+3. Open **Models**. A model is the large file that knows how to translate. The box **Download any model from Hugging Face** already holds a good one, `tencent/Hy-MT3-7B-GGUF:Q4_K_M`. Click **⬇ Download**. The file is about 5 GB, so check you have that much free disk space and expect a wait. When it is ready, Txyne uses it on its own if you have no model yet. Otherwise, click **Use** next to it in the list.
 4. Type text or drop a file in, then press **Translate**.
 
 ## Optional extras
@@ -38,7 +38,7 @@
 
 | What | Why | Size | Needed for |
 |---|---|---|---|
-| Txyne program | the app | 18 MB download (ZIP), 29 MB as an EXE | everything |
+| Txyne program | the app | 29 MB (EXE) | everything |
 | Engine | runs the models | 28 MB download (ZIP) | everything |
 | Translation model (Hy-MT3 7B) | translates text | 5.2 GB | everything |
 | Picture model (Ornith 9B, with its projector) | reads text in pictures and scans | 6.7 GB | pictures and scans |
