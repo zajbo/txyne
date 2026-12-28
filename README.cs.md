@@ -5,9 +5,9 @@
 # Txyne
 
 ### InterGalactic Multi-Purpose-Entity
-### jako tva Tchyne
+### jako tvá Tchyne
 
-**Překládá text, dokumenty a obrázky přímo ve vašem počítači. Nic se neposílá do cloudu.**
+**Překládejte text, dokumenty a obrázky přímo na svém počítači.**
 
 [**⬇ Stáhnout pro Windows**](https://github.com/zajbo/txyne/releases/latest) · [English](README.md)
 
@@ -15,17 +15,23 @@
 
 ---
 
-## Co umí
+## Co můžete přeložit
 
-* **Text:** napište, vložte nebo nadiktujte a stiskněte **Ctrl+Enter**. Nebo označte text v jakémkoli programu a stiskněte **Ctrl+Alt+T**.
-* **Dokumenty:** přetáhněte DOCX, ODT, EPUB, PDF, HTML, SRT/VTT a další.
-* **Zachování rozložení:** zaškrtněte **Keep formatting in translated pictures**. Obrázky a naskenovaná PDF si zachovají vzhled a mění se jen text: malý vestavěný detektor najde text, váš model OCR/Vision ho přečte a překladový model ho přeloží. PDF s textovou vrstvou se překládá jako text, takže text uvnitř jeho obrázků zatím nepřekládá.
-* **Přeložit vše:** přetáhněte více souborů a stiskněte **Translate all**. Překládají se postupně jeden po druhém.
+* **Text:** napište nebo vložte text a stiskněte **Ctrl+Enter**. Nebo označte text v libovolném programu a stiskněte **Ctrl+Alt+T**.
+* **Soubory:** přetáhněte Word (DOCX), OpenDocument (ODT), EPUB, PDF, webovou stránku (HTML) nebo titulky (SRT, VTT).
+* **Obrázky a naskenovaná PDF:** zaškrtněte **Keep formatting in translated pictures**. Text na obrázku se přeloží a obrázek si zachová svůj vzhled.
+* **Více souborů najednou:** přetáhněte je do okna a stiskněte **Translate all**. Txyne je překládá jeden po druhém.
 
 ## Jak začít
 
-1. Stáhněte `txyne.exe` a spusťte ho. Instalátor není potřeba.
-2. V **Settings** nainstalujte engine a v **Models** stáhněte model.
-3. Napište text nebo přetáhněte soubor a přeložte.
+1. Na stránce Releases stáhněte soubor, jehož název začíná na `txyne-` a končí na `.exe`, například `txyne-0.7.1.exe`. Dvakrát na něj klikněte. Instalátor není potřeba.
+2. Otevřete **Settings** a klikněte na **⬇ Install engine**. Engine spouští překladový model.
+3. Otevřete **Models** a stáhněte jeden model.
+4. Napište text nebo přetáhněte soubor a stiskněte **Translate**.
+
+## Dobré vědět
+
+* Pokud použijete model na vašem počítači, váš text zůstane na vašem počítači.
+* PDF, které má skutečný text, se přeloží jako text. Text uvnitř jeho obrázků zatím nepřekládáme.
 
 Více: [Sestavení vlastní verze](docs/BUILD.md) · [Branding pro vaši firmu](docs/BRANDING.md)

@@ -7,7 +7,7 @@
 ### InterGalactic Multi-Purpose-Entity
 ### like your Tchyne
 
-**Translates text, documents and pictures on your own PC. Nothing goes to the cloud.**
+**Translate text, documents and pictures on your own computer.**
 
 [**⬇ Download for Windows**](https://github.com/zajbo/txyne/releases/latest) · [Čeština](README.cs.md)
 
@@ -15,17 +15,23 @@
 
 ---
 
-## What it does
+## What you can translate
 
-* **Text:** type, paste or speak, press **Ctrl+Enter**. Or select text anywhere and press **Ctrl+Alt+T**.
-* **Documents:** drop in DOCX, ODT, EPUB, PDF, HTML, SRT/VTT and more.
-* **Keep the layout:** tick **Keep formatting in translated pictures**. Pictures and scanned PDFs keep their look and only the text changes: a small built-in detector finds the text, your OCR/Vision model reads it, and the translation model translates it. A PDF with a text layer is translated as text, so text inside its pictures is not translated yet.
-* **Translate all:** drop several files and press **Translate all**. They are translated one after another.
+* **Text:** type or paste it, then press **Ctrl+Enter**. Or select text in any program and press **Ctrl+Alt+T**.
+* **Files:** drop in Word (DOCX), OpenDocument (ODT), EPUB, PDF, web pages (HTML) or subtitles (SRT, VTT).
+* **Pictures and scanned PDFs:** tick **Keep formatting in translated pictures**. The text in the picture is translated, and the picture keeps its look.
+* **Several files:** drop them in and press **Translate all**. Txyne translates them one after another.
 
-## How to start
+## Getting started
 
-1. Download `txyne.exe` and run it. It needs no installer.
-2. In **Settings**, install the engine, and in **Models**, download a model.
-3. Type text or drop a file in, then translate.
+1. On the Releases page, download the file that starts with `txyne-` and ends with `.exe`, for example `txyne-0.7.1.exe`. Double-click it. No installer is needed.
+2. Open **Settings** and click **⬇ Install engine**. The engine runs the translation model.
+3. Open **Models** and download one model.
+4. Type text or drop a file in, then press **Translate**.
+
+## Good to know
+
+* With a model on your own computer, your text stays on your computer.
+* A PDF that has real text in it is translated as text. Text inside its pictures is not translated yet.
 
 More: [Build it yourself](docs/BUILD.md) · [Branding for your company](docs/BRANDING.md)
