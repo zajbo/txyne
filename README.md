@@ -55,6 +55,7 @@ The sizes come from the file sizes on Hugging Face and GitHub. BabelDOC was meas
 ## Good to know
 
 * With a model on your own computer, your text stays on your computer.
-* A PDF that has real text in it is translated as text. Text inside its pictures is not translated yet.
+* **PDFs with text** (you can select the text with the mouse) are translated as text. Pictures inside them stay as they are. To translate one, cut the picture out of the PDF, drop it into Txyne and press **Translate**.
+* **Scanned PDFs** (every page is a picture) are translated page by page. Tick **Keep formatting in translated pictures** to keep the look of the pages.
 
 More: [Build it yourself](docs/BUILD.md) · [Branding for your company](docs/BRANDING.md)

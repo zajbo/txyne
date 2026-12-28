@@ -55,6 +55,7 @@ Velikosti jsou z velikostí souborů na Hugging Face a GitHubu. BabelDOC jsme m�
 ## Dobré vědět
 
 * Pokud použijete model na vašem počítači, váš text zůstane na vašem počítači.
-* PDF, které má skutečný text, se přeloží jako text. Text uvnitř jeho obrázků zatím nepřekládáme.
+* **PDF s textem** (text v něm označíte myší) se přeloží jako text. Obrázky uvnitř něj zůstanou beze změny. Chcete-li jeden přeložit, vyjměte obrázek z PDF, přetáhněte ho do Txyne a stiskněte **Translate**.
+* **Naskenovaná PDF** (každá stránka je obrázek) se přeloží stránku po stránce. Zaškrtněte **Keep formatting in translated pictures**, aby zůstal zachován vzhled stránek.
 
 Více: [Sestavení vlastní verze](docs/BUILD.md) · [Branding pro vaši firmu](docs/BRANDING.md)
