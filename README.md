@@ -24,7 +24,7 @@
 
 ## How to start
 
-1. Download `txyne.exe` and run it. It needs no installer.
+1. Download the `.exe` file from the release (for example `txyne-0.7.0.exe`) and run it. It needs no installer.
 2. In **Settings**, install the engine, and in **Models**, download a model.
 3. Type text or drop a file in, then translate.
 
