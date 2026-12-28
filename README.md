@@ -29,6 +29,29 @@
 3. Open **Models**. A model is the large file that knows how to translate. The box **Download any model from Hugging Face** already holds a good one, `tencent/Hy-MT3-7B-GGUF:Q4_K_M`. Click **⬇ Download**. The file is about 5 GB, so check you have that much free disk space and expect a wait. When it is ready, Txyne uses it if it is the first model. Otherwise, click **Use** next to it in the list.
 4. Type text or drop a file in, then press **Translate**.
 
+## Optional extras
+
+* **Pictures and scans:** in **Models**, under **Recommended for OCR**, click `ornith-ai/Ornith-1.5-9B-GGUF:Q4_K_M`, then **⬇ Download**. In **Settings**, choose it under **OCR/Vision Model**.
+* **PDFs that keep their layout:** in **About**, click **⬇ Install** on the BabelDOC row.
+
+## Disk space
+
+| What | Why | Size | Needed for |
+|---|---|---|---|
+| Txyne program | the app | 18 MB download (ZIP), 29 MB as an EXE | everything |
+| Engine | runs the models | 28 MB download (ZIP) | everything |
+| Translation model (Hy-MT3 7B) | translates text | 5.2 GB | everything |
+| Picture model (Ornith 9B, with its projector) | reads text in pictures and scans | 6.7 GB | pictures and scans |
+| BabelDOC | keeps the layout of PDFs | about 1.1 GB on disk | PDFs with layout |
+
+Keep this much free space:
+
+* **Text only:** about 5.2 GB of models, so keep **6 GB** free.
+* **Text, pictures and scans:** about 12 GB, so keep **13 GB** free.
+* **Everything, including PDF layout:** about 13 GB, so keep **14 GB** free.
+
+The sizes come from the file sizes on Hugging Face and GitHub. BabelDOC was measured on Linux, so its size on Windows may differ.
+
 ## Good to know
 
 * With a model on your own computer, your text stays on your computer.

@@ -29,6 +29,29 @@
 3. Otevřete **Models**. Model je velký soubor, který umí překládat. Pole **Download any model from Hugging Face** už obsahuje dobrý model: `tencent/Hy-MT3-7B-GGUF:Q4_K_M`. Klikněte na **⬇ Download**. Soubor má asi 5 GB, zkontrolujte tedy, že máte volné místo na disku, a počítejte s čekáním. Až se stáhne, Txyne ho použije, pokud je první. Jinak u něj v seznamu klikněte na **Use**.
 4. Napište text nebo přetáhněte soubor a stiskněte **Translate**.
 
+## Volitelné doplňky
+
+* **Obrázky a skeny:** v **Models**, v řádku **Recommended for OCR**, klikněte na `ornith-ai/Ornith-1.5-9B-GGUF:Q4_K_M` a potom na **⬇ Download**. V **Settings** ho pak vyberte u **OCR/Vision Model**.
+* **PDF se zachovaným rozložením:** v **About** klikněte u řádku BabelDOC na **⬇ Install**.
+
+## Kolik místa na disku
+
+| Co | K čemu je to | Velikost | Potřeba pro |
+|---|---|---|---|
+| Program Txyne | samotná aplikace | 18 MB ke stažení (ZIP), 29 MB jako EXE | vše |
+| Engine | spouští modely | 28 MB ke stažení (ZIP) | vše |
+| Překladový model (Hy-MT3 7B) | překládá text | 5,2 GB | vše |
+| Model pro obrázky (Ornith 9B, s projektorem) | čte text z obrázků a skenů | 6,7 GB | obrázky a skeny |
+| BabelDOC | zachová rozložení PDF | asi 1,1 GB na disku | PDF s rozložením |
+
+Nechte volného místa:
+
+* **Jen text:** modely zabírají asi 5,2 GB, nechte tedy **6 GB** volných.
+* **Text, obrázky a skeny:** asi 12 GB, nechte **13 GB** volných.
+* **Vše včetně rozložení PDF:** asi 13 GB, nechte **14 GB** volných.
+
+Velikosti jsou z velikostí souborů na Hugging Face a GitHubu. BabelDOC jsme měřili na Linuxu, na Windows se jeho velikost může lišit.
+
 ## Dobré vědět
 
 * Pokud použijete model na vašem počítači, váš text zůstane na vašem počítači.
