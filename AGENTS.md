@@ -93,6 +93,10 @@ Unit tests: `cargo test`. Lint: `cargo clippy`. Keep new code free of warnings.
 
 - **One job at a time.** While any job runs (translation, file read, picture job, file-format job), every way to start work is blocked: Translate, Translate all, Ctrl+Enter, the hotkey, drop and paste. The top button is Stop. New entry points must use the same check (`working()` in `src/app.rs`). Clicking Translate on a second file does not queue it.
 
+- **Translate all runs again.** It is enabled whenever a file can be translated. When nothing is waiting, a click sends the finished and failed files back to Ready and runs them. Each file starts from 0:00.
+- **Time on Done.** A Done row shows how long its file took as `Done · m:ss`. The time starts when the file's status becomes Reading or Translating (`started` and `took` in `QueuedDoc`, set in `logic()`), so it is a duration, not a clock time.
+- **Stop on the text route** returns the file to Ready with no partial result. Translate all does not go on after a stop.
+
 - **UI language is English.** Docs are English. The Czech versions are `README.cs.md`, `docs/BUILD.cs.md` and `docs/BRANDING.cs.md`. Keep each Czech file matching its English one.
 - **App description** is the one in `brand.rs`. Do not call the app a universal translator.
 - **About:** one update button per component.
