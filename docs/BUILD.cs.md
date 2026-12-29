@@ -9,7 +9,7 @@ Potřebujete bezplatný účet na GitHubu a přístup k tomuto repozitáři.
 2. V seznamu vlevo klikněte na **Build Windows exe**.
 3. Klikněte na šedé tlačítko **Run workflow** (vpravo). Políčko *Branding folder* nechte `default` a klikněte na zelené **Run workflow**.
 4. Počkejte asi 5–8 minut. Žluté kolečko se změní na zelenou fajfku ✅. (Červený křížek ❌ znamená chybu, pošlete screenshot vývojáři.)
-5. Klikněte na dokončený běh (jeho název), sjeďte dolů k **Artifacts** a klikněte na **txyne-win64-default**. Stáhne se ZIP. Rozbalte ho – uvnitř je `txyne.exe`.
+5. Klikněte na dokončený běh (jeho název), sjeďte dolů k **Artifacts** a klikněte na **txyne-win64-default**. Stáhne se ZIP. Rozbalte ho – uvnitř je `txyne-<verze>.exe`.
 
 ## B. Verze s vlastním logem a barvami
 
@@ -20,7 +20,7 @@ Nejdřív připravte složku s brandingem, viz [BRANDING.cs.md](BRANDING.cs.md).
 1. Na stránce repozitáře klikněte na **Releases** → **Draft a new release**.
 2. V políčku *Choose a tag* napište nové číslo začínající `v`, například `v0.3.0`, a klikněte na **Create new tag**.
 3. Klikněte na **Publish release**.
-4. V záložce **Actions** se sama spustí sestavení. Až bude zelené, obnovte stránku vydání – přibudou `txyne.exe` a `txyne-win64.zip`.
+4. V záložce **Actions** se sama spustí sestavení. Až bude zelené, obnovte stránku vydání – přibude `txyne-<verze>.exe`.
 5. Všichni uživatelé Txyne uvidí v *About* tlačítko **⬆ New version 0.3.0**.
 
 > Před vydáním zvyšte číslo v souboru `Cargo.toml` (řádek `version = "0.3.0"`): na GitHubu soubor otevřete, klikněte na ✏️ tužku, přepište číslo a klikněte na **Commit changes**.
