@@ -77,7 +77,7 @@ Unit tests: `cargo test`. Lint: `cargo clippy`. Keep new code free of warnings.
 ## Release flow
 
 - The workflow is `.github/workflows/build.yml`, on `windows-latest`. It runs on a tag `v*` or from the Actions tab (*Run workflow*).
-- The workflow writes `txyne-<version>.exe` and `txyne-<version>-win64.zip`, with the version taken from `Cargo.toml`. A tag run attaches both to the GitHub Release.
+- The workflow writes `txyne-<version>.exe`, with the version taken from `Cargo.toml`. A tag run attaches that single file to the GitHub Release. There is no zip of the app itself; the engine's ZIP download is separate.
 - Bump `version` in `Cargo.toml` before tagging.
 - **Updater contract:** `update.rs` reads `releases/latest` on `zajbo/txyne` and looks for an asset whose name starts with `txyne-` and ends with `.exe` (`txyne-<version>.exe`). Renaming it breaks the update button. Older builds named the file `txyne.exe` and are not supported by the new updater.
 
