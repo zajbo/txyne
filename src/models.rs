@@ -78,6 +78,7 @@ pub fn hf_resolve(repo: &str, pattern: &str) -> anyhow::Result<Vec<(String, u64)
     if files.is_empty() {
         anyhow::bail!("no .gguf matching '{pattern}' in {repo}");
     }
+    prefer_plain(&mut files, pattern);
     // Keep one model: the first file, plus its other shards if it is split.
     let first = files[0].0.rsplit('/').next().unwrap_or(&files[0].0).to_string();
     match shard_prefix(&first) {
@@ -90,30 +91,136 @@ pub fn hf_resolve(repo: &str, pattern: &str) -> anyhow::Result<Vec<(String, u64)
     Ok(files)
 }
 
-/// Download a model (all shards). Runs on a worker thread.
-pub fn download_model(repo: String, pattern: String, p: Arc<Progress>) {
-    let r = (|| -> anyhow::Result<()> {
-        p.set_label(&format!("Resolving {repo}…"));
-        let files = hf_resolve(&repo, &pattern)?;
-        let total: u64 = files.iter().map(|f| f.1).sum();
-        p.total.store(total, Ordering::Relaxed);
-        let mut base = 0;
-        for (path, size) in &files {
-            let fname = path.rsplit('/').next().unwrap_or(path);
-            p.set_label(&format!("Downloading {fname}"));
-            let url = format!("https://huggingface.co/{repo}/resolve/main/{path}");
-            download::download(&url, &models_dir().join(fname), &p, base)?;
-            base += size;
-        }
-        Ok(())
-    })();
+/// Some repositories also offer `…-MTP-…` builds of the same quantization, which sort first.
+/// Unless MTP was asked for, the plain model is taken when there is one.
+fn prefer_plain(files: &mut Vec<(String, u64)>, pattern: &str) {
+    let is_mtp = |p: &str| name_tokens(p.rsplit('/').next().unwrap_or(p)).contains("mtp");
+    if !pattern.to_lowercase().contains("mtp") && files.iter().any(|(p, _)| !is_mtp(p)) {
+        files.retain(|(p, _)| !is_mtp(p));
+    }
+}
+
+/// The name a downloaded projector is saved under, so it is tied to its model even when the
+/// repository calls it just `mmproj-F16.gguf`.
+fn projector_file_name(model_file: &str) -> String {
+    let stem = model_file.strip_suffix(".gguf").unwrap_or(model_file);
+    let stem = match stem.find("-00001-of-") {
+        Some(i) => &stem[..i],
+        None => stem,
+    };
+    format!("mmproj-{stem}.gguf")
+}
+
+/// Picks the projector for `model_file` among a repository's files: most name parts in common,
+/// then f16 before bf16 before anything else. Generic names (`mmproj-F16.gguf`) count too,
+/// because they belong to the repository's model.
+fn pick_remote_projector(files: &[(String, u64)], model_file: &str) -> Option<(String, u64)> {
+    let want = name_tokens(model_file);
+    files
+        .iter()
+        .filter(|(p, _)| is_mmproj(p.rsplit('/').next().unwrap_or(p)))
+        .max_by_key(|(p, _)| {
+            let name = p.rsplit('/').next().unwrap_or(p).to_lowercase();
+            let precision = if name.contains("bf16") { 1 } else if name.contains("f16") { 2 } else { 0 };
+            (name_tokens(&name).intersection(&want).count(), precision)
+        })
+        .cloned()
+}
+
+/// Every file of a Hugging Face repository, with sizes.
+fn hf_files(repo: &str) -> anyhow::Result<Vec<(String, u64)>> {
+    let url = format!("https://huggingface.co/api/models/{repo}/tree/main?recursive=true");
+    let mut resp = download::agent().get(&url).call().map_err(|e| anyhow::anyhow!("{repo}: {e}"))?;
+    let v: serde_json::Value = resp.body_mut().read_json()?;
+    Ok(v.as_array()
+        .ok_or_else(|| anyhow::anyhow!("unexpected answer from Hugging Face for {repo}"))?
+        .iter()
+        .filter_map(|f| {
+            let p = f["path"].as_str()?;
+            let size = f["lfs"]["size"].as_u64().or(f["size"].as_u64()).unwrap_or(0);
+            Some((p.to_string(), size))
+        })
+        .collect())
+}
+
+/// Fetches one repository file into the models folder as `dest_name`, unless it is already there.
+fn fetch_file(repo: &str, path: &str, dest_name: &str, p: &Arc<Progress>, base: u64) -> anyhow::Result<()> {
+    let dest = models_dir().join(dest_name);
+    if dest.exists() {
+        log::info!("download: {dest_name} is already here");
+        return Ok(());
+    }
+    log::info!("download: {path} from {repo} -> {dest_name}");
+    p.set_label(&format!("Downloading {dest_name}"));
+    let url = format!("https://huggingface.co/{repo}/resolve/main/{path}");
+    download::download(&url, &dest, p, base)?;
+    log::info!("download: {dest_name} finished");
+    Ok(())
+}
+
+fn finish_download(what: &str, r: anyhow::Result<()>, p: &Progress) {
     match r {
         Ok(()) => {
             p.set_label("Done");
             p.finished.store(true, Ordering::Relaxed);
         }
-        Err(e) => p.fail(e),
+        Err(e) => {
+            log::error!("download of {what} failed: {e:#}");
+            p.fail(e);
+        }
     }
+}
+
+/// Fetches only the vision projector of an already downloaded model.
+pub fn download_projector(repo: String, model_file: String, p: Arc<Progress>) {
+    let r = (|| -> anyhow::Result<()> {
+        log::info!("vision projector: looking in {repo} for {model_file}");
+        p.set_label(&format!("Looking for the vision projector in {repo}…"));
+        let Some((path, size)) = pick_remote_projector(&hf_files(&repo)?, &model_file) else {
+            anyhow::bail!("{repo} has no mmproj file, so this model cannot read images. Choose a vision (VL) model.");
+        };
+        p.total.store(size, Ordering::Relaxed);
+        fetch_file(&repo, &path, &projector_file_name(&model_file), &p, 0)
+    })();
+    finish_download(&format!("the vision projector from {repo}"), r, &p);
+}
+
+/// Download a model (all shards) and its vision projector when the repo has one. Runs on a worker thread.
+pub fn download_model(repo: String, pattern: String, p: Arc<Progress>) {
+    let r = (|| -> anyhow::Result<()> {
+        log::info!("download: model {repo} ({pattern})");
+        p.set_label(&format!("Resolving {repo}…"));
+        // (path in the repository, size, file name in the models folder)
+        let mut files: Vec<(String, u64, String)> = hf_resolve(&repo, &pattern)?
+            .into_iter()
+            .map(|(path, size)| {
+                let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                (path, size, name)
+            })
+            .collect();
+        let main_name = files.first().map(|f| f.2.clone());
+        if let Some(main) = &main_name {
+            match hf_files(&repo) {
+                Ok(all) => match pick_remote_projector(&all, main) {
+                    Some((path, size)) => files.push((path, size, projector_file_name(main))),
+                    None => log::info!("download: {repo} has no vision projector (text-only model)"),
+                },
+                Err(e) => log::error!("download: looking for a vision projector failed: {e:#}"),
+            }
+        }
+        p.total.store(files.iter().map(|f| f.1).sum(), Ordering::Relaxed);
+        let mut base = 0;
+        for (path, size, name) in &files {
+            fetch_file(&repo, path, name, &p, base)?;
+            base += size;
+        }
+        // Remember where the model came from, so its vision projector can be fetched later.
+        if let Some(main) = main_name {
+            let _ = std::fs::write(models_dir().join(format!("{main}.repo")), repo.as_bytes());
+        }
+        Ok(())
+    })();
+    finish_download(&repo, r, &p);
 }
 
 pub struct LocalModel {
@@ -121,6 +228,134 @@ pub struct LocalModel {
     #[allow(dead_code)]
     pub path: PathBuf,
     pub size: u64,
+}
+
+/// Vision projector files (`mmproj-*.gguf`). They belong to a vision model, so they are not listed as models.
+fn is_mmproj(name: &str) -> bool {
+    let l = name.to_lowercase();
+    l.ends_with(".gguf") && l.contains("mmproj")
+}
+
+/// Name parts that say how a file was packed, not which model it is.
+fn name_tokens(name: &str) -> std::collections::HashSet<String> {
+    let stem = name.to_lowercase();
+    let stem = stem.trim_end_matches(".gguf");
+    stem.split(['-', '_', '.', ' '])
+        .filter(|t| {
+            !t.is_empty()
+                && *t != "mmproj"
+                && *t != "f16"
+                && *t != "f32"
+                && *t != "bf16"
+                && *t != "gguf"
+                && !(t.starts_with('q') && t.chars().nth(1).is_some_and(|c| c.is_ascii_digit()))
+                && !t.starts_with("iq")
+        })
+        .map(String::from)
+        .collect()
+}
+
+/// The Hugging Face repository a downloaded model came from (recorded at download time).
+pub fn repo_of(model_file: &str) -> Option<String> {
+    std::fs::read_to_string(models_dir().join(format!("{model_file}.repo")))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// The folder for downloaded models (for messages).
+pub fn models_dir_path() -> PathBuf {
+    models_dir()
+}
+
+/// The vision projector that belongs to `model_file`: the downloaded `mmproj-*.gguf` sharing the most
+/// name parts with it (at least two, so that e.g. a 3B projector is not used for a 7B model).
+pub fn mmproj_for(model_file: &str) -> Option<String> {
+    let names: Vec<String> = std::fs::read_dir(models_dir())
+        .ok()?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    best_projector(model_file, names.iter().map(String::as_str)).map(String::from)
+}
+
+/// Pure part of `mmproj_for`: the projector name among `names` that best matches `model_file`.
+fn best_projector<'a>(model_file: &str, names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let names: Vec<&str> = names.collect();
+    let own = projector_file_name(model_file);
+    if let Some(n) = names.iter().copied().find(|n| n.eq_ignore_ascii_case(&own)) {
+        return Some(n);
+    }
+    let want = name_tokens(model_file);
+    let mut best: Option<(usize, &str)> = None;
+    for name in names {
+        if !is_mmproj(name) {
+            continue;
+        }
+        let score = name_tokens(name).intersection(&want).count();
+        if score >= 2 && best.is_none_or(|(s, _)| score > s) {
+            best = Some((score, name));
+        }
+    }
+    best.map(|(_, n)| n)
+}
+
+#[cfg(test)]
+mod projector_tests {
+    use super::best_projector;
+
+    #[test]
+    fn projector_matches_its_own_model_size() {
+        let files = ["mmproj-Qwen2.5-VL-3B-Instruct-f16.gguf", "mmproj-Qwen2.5-VL-7B-Instruct-f16.gguf"];
+        let pick = |m: &str| best_projector(m, files.iter().copied());
+        assert_eq!(pick("Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf"), Some("mmproj-Qwen2.5-VL-7B-Instruct-f16.gguf"));
+        assert_eq!(pick("Qwen2.5-VL-3B-Instruct-Q8_0.gguf"), Some("mmproj-Qwen2.5-VL-3B-Instruct-f16.gguf"));
+    }
+
+    #[test]
+    fn generic_projector_name_in_a_repo_is_found_and_saved_per_model() {
+        let repo = vec![
+            ("Qwen3-VL-8B-Instruct-Q4_K_M.gguf".to_string(), 5),
+            ("mmproj-BF16.gguf".to_string(), 2),
+            ("mmproj-F16.gguf".to_string(), 1),
+        ];
+        let model = "Qwen3-VL-8B-Instruct-Q4_K_M.gguf";
+        assert_eq!(super::pick_remote_projector(&repo, model), Some(("mmproj-F16.gguf".to_string(), 1)));
+        let saved = super::projector_file_name(model);
+        assert_eq!(best_projector(model, [saved.as_str()].into_iter()), Some(saved.as_str()));
+        assert_eq!(super::pick_remote_projector(&repo[..1], model), None);
+    }
+
+    #[test]
+    fn plain_build_is_preferred_and_projector_with_mmproj_inside_the_name_is_found() {
+        let mut files = vec![("Qwythos-9B-v2-MTP-Q4_K_M.gguf".to_string(), 2), ("Qwythos-9B-v2-Q4_K_M.gguf".to_string(), 1)];
+        super::prefer_plain(&mut files, "Q4_K_M");
+        assert_eq!(files, vec![("Qwythos-9B-v2-Q4_K_M.gguf".to_string(), 1)]);
+        let repo = vec![("Qwythos-9B-v2.mmproj-f16.gguf".to_string(), 1), ("Qwythos-9B-v2.Q4_K_M.gguf".to_string(), 5)];
+        assert!(super::pick_remote_projector(&repo, "Qwythos-9B-v2.Q4_K_M.gguf").is_some());
+        assert_eq!(
+            best_projector("Qwythos-9B-v2-Q4_K_M.gguf", ["Qwythos-9B-v2.mmproj-f16.gguf"].into_iter()),
+            Some("Qwythos-9B-v2.mmproj-f16.gguf")
+        );
+    }
+
+    #[test]
+    #[ignore = "needs network"]
+    fn qwythos_live() {
+        for repo in ["empero-ai/Qwythos-9B-v2-GGUF", "mradermacher/Qwythos-9B-v2-GGUF", "ornith-ai/Ornith-1.5-9B-GGUF"] {
+            let files = super::hf_resolve(repo, "Q4_K_M").unwrap();
+            let main = files[0].0.clone();
+            let mm = super::pick_remote_projector(&super::hf_files(repo).unwrap(), &main);
+            println!("{repo}: model {main}, projector {mm:?}");
+        }
+    }
+
+    #[test]
+    fn text_only_model_and_no_projector_give_none() {
+        let files = ["mmproj-Qwen2.5-VL-7B-Instruct-f16.gguf", "Hy-MT3-7B-Q4_K_M.gguf"];
+        assert_eq!(best_projector("Hy-MT3-7B-Q4_K_M.gguf", files.iter().copied()), None);
+        assert_eq!(best_projector("Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf", ["Hy-MT3-7B-Q4_K_M.gguf"].into_iter()), None);
+    }
 }
 
 /// Downloaded models. For sharded models only the first shard is listed (size = all shards).
@@ -131,8 +366,7 @@ pub fn local_models() -> Vec<LocalModel> {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
-            name.to_lowercase()
-                .ends_with(".gguf")
+            (name.to_lowercase().ends_with(".gguf") && !is_mmproj(&name))
                 .then(|| (name, e.path(), e.metadata().map(|m| m.len()).unwrap_or(0)))
         })
         .collect();

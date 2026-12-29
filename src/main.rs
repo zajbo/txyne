@@ -2,20 +2,31 @@
 //! Txyne – InterGalactic Multi-Purpose-Entity Know-It-All: a lightweight helper powered by local LLMs (translation, voice input).
 
 mod app;
+mod applog;
+mod babeldoc;
 mod brand;
 mod canary;
 mod config;
+mod docs;
+mod imgtrans;
+mod export;
+mod keepfmt;
+mod pdfkeep;
+mod pdfview;
+mod scanpdf;
 mod download;
 mod engine;
 mod hw;
 mod lang;
 mod llm;
 mod models;
+mod ocr;
 mod update;
 mod platform;
 mod voice;
 
 fn main() -> eframe::Result<()> {
+    applog::init();
     update::cleanup_old();
     // After an update/rollback the previous process may still be shutting down.
     if std::env::args().any(|a| a == "--restarted") {

@@ -1,6 +1,6 @@
 [package]
 name = "txyne"
-version = "0.2.0"
+version = "0.7.1"
 edition = "2024"
 license = "MIT"
 description = "Txyne – InterGalactic Multi-Purpose-Entity Know-It-All: a lightweight helper powered by local LLMs (translation, voice input)"
@@ -10,17 +10,27 @@ name = "txyne"
 path = "src/main.rs"
 
 [dependencies]
+ab_glyph = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 anyhow = "1.0.105"
 arboard = "3.7.0"
 cpal = "0.18.2"
 dirs = "7.0.0"
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard", "links"] }
 egui = { version = "0.38.1", features = ["monochrome_emoji_fonts"] }
+egui_commonmark = { version = "0.27.0", default-features = false }
+base64 = "0.22"
+harumi = { version = "1.32", features = ["draw", "html"] }
+lopdf = "0.42"
+encoding_rs = "0.8.44"
 global-hotkey = "0.11.0"
 log = "0.4.35"
 ndarray = "0.17"
 ort = { version = "=2.0.0-rc.12", features = ["load-dynamic"] }
+pdf-extract = "0.12.1"
 png = "0.17"
+printpdf = { version = "0.14", default-features = false }
+quick-xml = "0.43.0"
 raw-window-handle = "0.6"
 rfd = "0.18.0"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -42,7 +52,6 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
 
 # Linux build is only for development / UI screenshots.
 [target.'cfg(target_os = "linux")'.dependencies]
