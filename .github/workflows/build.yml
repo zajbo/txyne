@@ -31,20 +31,14 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           $exe = "txyne-$version.exe"
-          $zip = "txyne-$version-win64.zip"
           Copy-Item target/release/txyne.exe "dist/$exe"
-          Compress-Archive -Path "dist/$exe", README.md, LICENSE -DestinationPath "dist/$zip" -Force
       - uses: actions/upload-artifact@v4
         with:
           name: txyne-win64-${{ env.TXYNE_BRAND }}
-          path: |
-            dist/*.exe
-            dist/*.zip
+          path: dist/*.exe
       - name: Attach to GitHub release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            dist/*.exe
-            dist/*.zip
+          files: dist/*.exe
           generate_release_notes: true

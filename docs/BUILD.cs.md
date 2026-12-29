@@ -20,7 +20,7 @@ Nejdřív připravte složku s brandingem, viz [BRANDING.cs.md](BRANDING.cs.md).
 1. Na stránce repozitáře klikněte na **Releases** → **Draft a new release**.
 2. V políčku *Choose a tag* napište nové číslo začínající `v`, například `v0.3.0`, a klikněte na **Create new tag**.
 3. Klikněte na **Publish release**.
-4. V záložce **Actions** se sama spustí sestavení. Až bude zelené, obnovte stránku vydání – přibudou `txyne-<verze>.exe` a `txyne-<verze>-win64.zip`.
+4. V záložce **Actions** se sama spustí sestavení. Až bude zelené, obnovte stránku vydání – přibude `txyne-<verze>.exe`.
 5. Všichni uživatelé Txyne uvidí v *About* tlačítko **⬆ New version 0.3.0**.
 
 > Před vydáním zvyšte číslo v souboru `Cargo.toml` (řádek `version = "0.3.0"`): na GitHubu soubor otevřete, klikněte na ✏️ tužku, přepište číslo a klikněte na **Commit changes**.
