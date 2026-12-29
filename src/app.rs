@@ -919,6 +919,13 @@ impl TxyneApp {
     /// Called when one translation ends: stores the result on its queue item and goes on if "Translate all" runs.
     fn finish_queue_item(&mut self) {
         let Some(i) = self.translating.take() else { return };
+        if self.cancel.load(Ordering::Relaxed) {
+            // Stopped by the user: the row is ready again, with no partial result, and Translate all stops.
+            self.queue[i].status = DocStatus::Ready;
+            self.queue[i].output.clear();
+            self.queue_auto = false;
+            return;
+        }
         match self.error.clone() {
             Some(e) => {
                 self.queue[i].status = DocStatus::TranslateFailed(e);
