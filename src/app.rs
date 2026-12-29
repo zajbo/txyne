@@ -546,6 +546,8 @@ impl TxyneApp {
                 needs_read: picture,
                 translate_after_read: false,
                 kept: None,
+                started: None,
+                took: None,
             });
             if picture {
                 if single {
@@ -578,6 +580,8 @@ impl TxyneApp {
             needs_read: false,
             translate_after_read: false,
             kept: None,
+            started: None,
+            took: None,
         });
     }
 
@@ -1958,8 +1962,8 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
         let n = self.queue.len();
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("Files: {n}")).strong().small());
-            let pending = self.queue.iter().any(|d| d.is_pending());
-            if ui.add_enabled(!self.working() && pending, egui::Button::new("▶ Translate all").small()).clicked() {
+            let runnable = self.queue.iter().any(|d| d.can_translate());
+            if ui.add_enabled(!self.working() && runnable, egui::Button::new("▶ Translate all").small()).clicked() {
                 translate_all = true;
             }
             // Shown once every translation has finished.
@@ -2041,7 +2045,11 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                                     ui.spinner();
                                 }
                                 DocStatus::Done => {
-                                    ui.label(RichText::new("Done").weak().small());
+                                    let done = match d.took {
+                                        Some(t) => format!("Done · {}", crate::ocr::clock_text(t)),
+                                        None => "Done".to_string(),
+                                    };
+                                    ui.label(RichText::new(done).weak().small());
                                 }
                             }
                             // The name comes last and takes the space left over: it starts at the left edge,
@@ -2070,6 +2078,14 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
             self.clear_input();
         }
         if translate_all {
+            // Nothing is waiting, so the finished and failed files go back to Ready and run again.
+            if !self.queue.iter().any(|d| d.is_pending()) {
+                for d in self.queue.iter_mut() {
+                    if matches!(d.status, DocStatus::Done | DocStatus::TranslateFailed(_)) {
+                        d.status = DocStatus::Ready;
+                    }
+                }
+            }
             self.queue_auto = true;
             self.advance_queue();
         }
@@ -3312,6 +3328,27 @@ impl eframe::App for TxyneApp {
         self.handle_events();
         self.poll_translation();
         self.poll_misc();
+        // Keep each file's start and its time once Done, from the status it has now.
+        for d in self.queue.iter_mut() {
+            match d.status {
+                DocStatus::Reading | DocStatus::Translating => {
+                    if d.took.is_some() {
+                        d.took = None;
+                        d.started = None;
+                    }
+                    d.started.get_or_insert_with(Instant::now);
+                }
+                DocStatus::Done => {
+                    if d.took.is_none() {
+                        d.took = d.started.map(|t| t.elapsed());
+                    }
+                }
+                _ => {
+                    d.started = None;
+                    d.took = None;
+                }
+            }
+        }
         // When the last running file ends, the panes show the selected row, with its own text and translation.
         let working_now = self.working();
         if !working_now && !self.reading() {
@@ -4024,6 +4061,9 @@ struct QueuedDoc {
     translate_after_read: bool,
     /// Translated file in its own format (DOCX, PDF with BabelDOC, ...), in a temp folder, once done.
     kept: Option<std::path::PathBuf>,
+    /// When this file started its current run, and how long it took once Done.
+    started: Option<Instant>,
+    took: Option<Duration>,
 }
 
 #[derive(Clone, PartialEq)]
