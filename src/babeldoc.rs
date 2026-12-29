@@ -117,6 +117,7 @@ fn kill_tree(child: &mut std::process::Child) {
 }
 
 /// The percentage BabelDOC reported last in its log, for example `45%`; empty when it reported none.
+/// BabelDOC's tqdm bar writes `NN%|` each time it moves (see `RUNNER`).
 fn last_percent(log: &Path) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut f) = std::fs::File::open(log) else { return String::new() };
@@ -126,20 +127,17 @@ fn last_percent(log: &Path) -> String {
     if f.seek(SeekFrom::Start(from)).is_err() {
         return String::new();
     }
-    let mut buf = String::new();
-    if f.read_to_string(&mut buf).is_err() {
+    let mut bytes = Vec::new();
+    if f.read_to_end(&mut bytes).is_err() {
         return String::new();
     }
-    for line in buf.lines().rev() {
-        if let Some(at) = line.rfind('%') {
-            let digits: String = line[..at].chars().rev().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-            let digits: String = digits.chars().rev().collect();
-            if !digits.is_empty() {
-                return format!("{digits}%");
-            }
-        }
-    }
-    String::new()
+    // The window can start in the middle of a UTF-8 character (Czech text, bar characters):
+    // read it lossily, so one broken character at the start does not hide the percentage.
+    let buf = String::from_utf8_lossy(&bytes);
+    let Some(at) = buf.rfind("%|") else { return String::new() };
+    let digits: String = buf[..at].chars().rev().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    let digits: String = digits.chars().rev().collect();
+    if digits.is_empty() { String::new() } else { format!("{digits}%") }
 }
 
 fn tail(path: &Path) -> String {
@@ -147,6 +145,22 @@ fn tail(path: &Path) -> String {
     let lines: Vec<&str> = text.lines().collect();
     lines[lines.len().saturating_sub(12)..].join("\n")
 }
+
+/// Runs BabelDOC's own command line (`babeldoc.main`) with its progress bar in plain text.
+/// Its rich bar prints nothing when the output goes to a file, so no percentage ever reached the log.
+/// The tqdm bar prints `NN%|` on every step; the app reads that in `last_percent`.
+const RUNNER: &str = r#"import asyncio, multiprocessing as mp, sys
+import babeldoc.main as m
+_orig = m.create_progress_handler
+def _plain_progress(translation_config, show_log=False):
+    translation_config.use_rich_pbar = False
+    return _orig(translation_config, show_log)
+if __name__ == '__main__':
+    mp.set_start_method('spawn' if sys.platform == 'win32' else 'forkserver')
+    m.create_progress_handler = _plain_progress
+    sys.argv = ['babeldoc'] + sys.argv[1:]
+    asyncio.run(m.main())
+"#;
 
 /// Installs BabelDOC. Worker thread; progress and errors go to `p`.
 /// An existing install is moved aside first: if the new install fails, the old one is put back.
@@ -345,7 +359,7 @@ pub fn translate(
     let log_err = log_file.try_clone()?;
     let mut child = command(&python_exe())
         .args([
-            "-m", "babeldoc.main",
+            "-c", RUNNER,
             "--files", input.to_str().unwrap_or("input.pdf"),
             "--lang-in", lang_in,
             "--lang-out", lang_out,
@@ -471,5 +485,39 @@ mod tests {
         let cancel = AtomicBool::new(false);
         translate(&src, &dst, "de", "cs", &base, "", "stub", &cancel, &mut |_| {}).unwrap();
         assert!(std::fs::metadata(&dst).unwrap().len() > 1000);
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::last_percent;
+
+    fn log_with(text: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("txyne-test-log-{}-{}.log", std::process::id(), text.len()));
+        std::fs::write(&p, text).unwrap();
+        p
+    }
+
+    #[test]
+    fn reads_the_last_tqdm_percentage() {
+        let p = log_with("translate:   1%|  | 1/100\rtranslate:  45%|████| 45/100\r");
+        assert_eq!(last_percent(&p), "45%");
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn no_percentage_gives_empty() {
+        let p = log_with("INFO starting\n");
+        assert_eq!(last_percent(&p), "");
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn window_starting_inside_a_character_still_reads() {
+        // 12001 bytes of 2-byte characters after one ASCII byte: the 8 KB window starts mid-character.
+        let text = format!("x{}translate:  37%|", "á".repeat(6000));
+        let p = log_with(&text);
+        assert_eq!(last_percent(&p), "37%");
+        let _ = std::fs::remove_file(p);
     }
 }

@@ -21,9 +21,11 @@
 * **Soubory:** přetáhněte Word (DOCX), OpenDocument (ODT), EPUB, PDF, webovou stránku (HTML), titulky (SRT, VTT) a další.
 * **Obrázky a naskenovaná PDF:** zaškrtněte **Keep formatting in translated pictures**. Text na obrázku se přeloží a obrázek si zachová svůj vzhled.
 * **Více souborů najednou:** přetáhněte je do okna a stiskněte **Translate all**. Txyne je překládá jeden po druhém.
+* **Průběh:** každý soubor ukazuje, co právě dělá. Po dokončení ukáže, jak dlouho to trvalo. Když jsou všechny hotové, Translate all se spustí znovu. Stop vrátí soubor do stavu Ready, bez částečného textu.
 
 ## Jak začít
 
+<<<<<<< HEAD
 1. Na stránce Releases stáhněte soubor, jehož název začíná na `txyne-` a končí na `.exe`, například `txyne-0.7.1.exe`. Dvakrát na něj klikněte. Instalátor není potřeba.
 2. Otevřete **Settings** a klikněte na **⬇ Install engine**. Engine je malý pomocný program, který na vašem počítači provádí překlad. Stačí ho nainstalovat jednou.
 3. Otevřete **Models**. Model je velký soubor, který umí překládat. Pole **Download any model from Hugging Face** už obsahuje dobrý model: `tencent/Hy-MT3-7B-GGUF:Q4_K_M`. Klikněte na **⬇ Download**. Soubor má asi 5 GB, zkontrolujte tedy, že máte volné místo na disku, a počítejte s čekáním. Až se stáhne, Txyne ho použije sám, pokud zatím žádný model nemáte. Jinak u něj v seznamu klikněte na **Use**.
@@ -60,5 +62,10 @@ Velikosti jsou z velikostí souborů na Hugging Face a GitHubu. BabelDOC jsme m�
 * Pokud použijete model na vašem počítači, váš text zůstane na vašem počítači.
 * **PDF s textem** (text v něm označíte myší) se přeloží jako text. Obrázky uvnitř něj zůstanou beze změny. Chcete-li jeden přeložit, vyjměte obrázek z PDF, přetáhněte ho do Txyne a stiskněte **Translate**.
 * **Naskenovaná PDF** (každá stránka je obrázek) se přeloží stránku po stránce. Zaškrtněte **Keep formatting in translated pictures**, aby zůstal zachován vzhled stránek.
+=======
+1. Stáhněte `.exe` soubor z vydání (například `txyne-0.7.0.exe`) a spusťte ho. Instalátor není potřeba.
+2. V **Settings** nainstalujte engine a v **Models** stáhněte model.
+3. Napište text nebo přetáhněte soubor a přeložte.
+>>>>>>> origin/main
 
 Více: [Sestavení vlastní verze](docs/BUILD.md) · [Branding pro vaši firmu](docs/BRANDING.md)

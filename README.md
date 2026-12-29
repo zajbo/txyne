@@ -21,6 +21,7 @@
 * **Files:** drop in Word (DOCX), OpenDocument (ODT), EPUB, PDF, web pages (HTML), subtitles (SRT, VTT) and more.
 * **Pictures and scanned PDFs:** tick **Keep formatting in translated pictures**. The text in the picture is translated, and the picture keeps its look.
 * **Several files:** drop them in and press **Translate all**. Txyne translates them one after another.
+* **Progress:** each file shows what it is doing. When it is done, it shows how long it took. When everything is done, Translate all runs again. Stop sets a file back to Ready, with no partial text.
 
 ## Getting started
 

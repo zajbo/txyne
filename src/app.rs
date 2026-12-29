@@ -92,6 +92,20 @@ pub struct TxyneApp {
     /// Extension of the file the current translation came from; decides how Preview shows it.
     output_ext: String,
     show_preview: bool,
+    /// A finished row is shown while another file runs (its panes read from the queue, not the live fields).
+    peeking: bool,
+    /// Stop was pressed and the running jobs are still ending.
+    stopping: bool,
+    /// Whether a job was running at the last frame; used to end peeking when the queue stops.
+    was_working: bool,
+    /// The picture of the selected image file shown in the source pane before it is read (text route).
+    src_image: Option<(u64, egui::TextureHandle)>,
+    /// Stop flag of the file being read (OCR); Stop sets it and the request is dropped.
+    read_stop: Arc<AtomicBool>,
+    /// Reads started and not yet returned (a stopped read may still be ending).
+    read_inflight: usize,
+    /// When the latest read started; the reading row shows its elapsed time.
+    read_started: Option<Instant>,
     md_cache: egui_commonmark::CommonMarkCache,
     /// "Translate all" is running: start the next pending document when one finishes.
     queue_auto: bool,
@@ -274,6 +288,13 @@ impl TxyneApp {
             selected: None,
             output_ext: String::new(),
             show_preview: false,
+            peeking: false,
+            stopping: false,
+            was_working: false,
+            src_image: None,
+            read_stop: Arc::new(AtomicBool::new(false)),
+            read_inflight: 0,
+            read_started: None,
             md_cache: egui_commonmark::CommonMarkCache::default(),
             queue_auto: false,
             doc_tx,
@@ -525,6 +546,8 @@ impl TxyneApp {
                 needs_read: picture,
                 translate_after_read: false,
                 kept: None,
+                started: None,
+                took: None,
             });
             if picture {
                 if single {
@@ -557,6 +580,8 @@ impl TxyneApp {
             needs_read: false,
             translate_after_read: false,
             kept: None,
+            started: None,
+            took: None,
         });
     }
 
@@ -567,6 +592,7 @@ impl TxyneApp {
         let cfg = self.cfg.clone();
         let engine = self.engine.clone();
         std::thread::spawn(move || {
+            crate::llm::set_stop_flag(cancel.clone());
             crate::ocr::start_clock();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| translate_picture(&path, &cfg, &engine, &cancel)))
                 .unwrap_or_else(|p| {
@@ -587,13 +613,20 @@ impl TxyneApp {
         });
     }
 
-    fn spawn_read(&self, ctx: &egui::Context, id: u64, path: std::path::PathBuf) {
+    fn spawn_read(&mut self, ctx: &egui::Context, id: u64, path: std::path::PathBuf) {
         let tx = self.doc_tx.clone();
         let ctx = ctx.clone();
         let cfg = self.cfg.clone();
         let engine = self.engine.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.read_stop = stop.clone();
+        self.read_inflight += 1;
+        self.read_started = Some(Instant::now());
         std::thread::spawn(move || {
+            crate::llm::set_stop_flag(stop);
+            crate::ocr::set_note("");
             let result = read_document(&path, &cfg, &engine);
+            crate::ocr::set_note("");
             let _ = tx.send(DocRead { id, result });
             ctx.request_repaint();
         });
@@ -632,6 +665,7 @@ impl TxyneApp {
         let engine = self.engine.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
+            crate::llm::set_stop_flag(cancel.clone());
             let job = KeepJob {
                 cfg: &cfg,
                 engine: &engine,
@@ -702,6 +736,10 @@ impl TxyneApp {
     /// Translate button: a file in the list is translated as that file (see start_queue_item);
     /// typed text, or no file, goes through the text pipeline.
     fn translate_clicked(&mut self, ctx: &egui::Context) {
+        // One file at a time: while a job runs, the button is Stop, and nothing else starts.
+        if self.working() {
+            return;
+        }
         if let Some(i) = self.selected {
             self.sync_picture_mode(ctx, i);
             if let Some(d) = self.queue.get(i) {
@@ -776,7 +814,14 @@ impl TxyneApp {
 
     /// Shows a queue item: its text in the input pane and its translation (if any) in the output pane.
     fn select_queue_item(&mut self, i: usize) {
-        if self.working() || i >= self.queue.len() {
+        if i >= self.queue.len() {
+            return;
+        }
+        if self.working() {
+            // While a file runs, a finished row can be shown beside it, and the running row shows its live progress.
+            // The running translation's own fields are left alone.
+            self.selected = Some(i);
+            self.peeking = self.queue[i].status != DocStatus::Translating;
             return;
         }
         let d = &self.queue[i];
@@ -795,7 +840,10 @@ impl TxyneApp {
             return;
         }
         let ctx = self.ctx.clone();
-        self.selected = Some(i);
+        // A finished row the user is looking at stays on screen while the next file runs.
+        if !self.peeking {
+            self.selected = Some(i);
+        }
         self.sync_picture_mode(&ctx, i);
         if self.queue[i].picture_mode {
             let id = self.queue[i].id;
@@ -832,7 +880,27 @@ impl TxyneApp {
     /// A failed item is shown with its error, and the next one goes on.
     /// A translation or a file-format job is running.
     fn working(&self) -> bool {
-        self.busy || self.keep_rx.is_some() || self.queue.iter().any(|d| d.status == DocStatus::Translating)
+        any_job_running(self.busy, self.keep_rx.is_some(), self.queue.iter().map(|d| &d.status), self.read_inflight)
+    }
+
+    /// Stop: every job stops at its next check, and a file being read goes back to Ready. Late results are dropped.
+    fn stop_all(&mut self) {
+        self.stopping = true;
+        self.cancel.store(true, Ordering::Relaxed);
+        self.keep_cancel.store(true, Ordering::Relaxed);
+        self.pic_cancel.store(true, Ordering::Relaxed);
+        self.read_stop.store(true, Ordering::Relaxed);
+        self.queue_auto = false;
+        for d in self.queue.iter_mut().filter(|d| d.status == DocStatus::Reading) {
+            d.status = DocStatus::Ready;
+            d.needs_read = true;
+            d.translate_after_read = false;
+        }
+    }
+
+    /// A file is being read (OCR or text extraction).
+    fn reading(&self) -> bool {
+        self.read_inflight > 0 || self.queue.iter().any(|d| d.status == DocStatus::Reading)
     }
 
     fn advance_queue(&mut self) {
@@ -851,6 +919,13 @@ impl TxyneApp {
     /// Called when one translation ends: stores the result on its queue item and goes on if "Translate all" runs.
     fn finish_queue_item(&mut self) {
         let Some(i) = self.translating.take() else { return };
+        if self.cancel.load(Ordering::Relaxed) {
+            // Stopped by the user: the row is ready again, with no partial result, and Translate all stops.
+            self.queue[i].status = DocStatus::Ready;
+            self.queue[i].output.clear();
+            self.queue_auto = false;
+            return;
+        }
         match self.error.clone() {
             Some(e) => {
                 self.queue[i].status = DocStatus::TranslateFailed(e);
@@ -871,10 +946,12 @@ impl TxyneApp {
             return;
         }
         let mut open = true;
-        let ext = self.output_ext.clone();
-        let text = self.output.clone();
-        let stem = self
-            .doc_name
+        // A finished row shown while another file runs previews its own name and translation.
+        let (ext, text, name) = match self.peek_row() {
+            Some(d) => (output_ext_for(&d.name), d.output.clone(), Some(d.name.clone())),
+            None => (self.output_ext.clone(), self.output.clone(), self.doc_name.clone()),
+        };
+        let stem = name
             .as_deref()
             .and_then(|n| std::path::Path::new(n).file_stem())
             .map(|s| s.to_string_lossy().into_owned())
@@ -926,6 +1003,41 @@ impl TxyneApp {
             "Translating…"
         } else {
             "Press Translate. The translation appears here."
+        }
+    }
+
+    /// The finished row shown while another file runs, if the user picked one.
+    fn peek_index(&self) -> Option<usize> {
+        if !self.working() || !self.peeking {
+            return None;
+        }
+        self.selected.filter(|&i| self.queue.get(i).is_some_and(|d| d.status != DocStatus::Translating))
+    }
+
+    fn peek_row(&self) -> Option<&QueuedDoc> {
+        self.peek_index().and_then(|i| self.queue.get(i))
+    }
+
+    /// The translation the output pane shows: the peeked row's, or the live one.
+    fn shown_output(&self) -> &str {
+        match self.peek_row() {
+            Some(d) => d.output.as_str(),
+            None => self.output.as_str(),
+        }
+    }
+
+    /// Saves queue item `i` as its own file: a picture as PNG, a file in its own format, or its text.
+    fn save_queue_item(&mut self, i: usize) {
+        let d = &self.queue[i];
+        let result = if let Some(png) = d.picture.clone() {
+            save_picture(&d.source, &png, &d.target)
+        } else if let Some(made) = d.kept.clone() {
+            Self::save_made_file(&d.source, &made)
+        } else {
+            save_translation(&d.source, &d.output, &d.target)
+        };
+        if let Err(e) = result {
+            self.error = Some(e);
         }
     }
 
@@ -1008,6 +1120,7 @@ impl TxyneApp {
             Backend::Api => "Translating…".into(),
         };
         std::thread::spawn(move || {
+            crate::llm::set_stop_flag(cancel.clone());
             let (base, key, model) = match cfg.backend {
                 Backend::Api => (cfg.api_url.clone(), cfg.api_key.clone(), cfg.api_model.clone()),
                 Backend::Local => {
@@ -1062,7 +1175,7 @@ impl TxyneApp {
                 temperature: cfg.temperature,
             };
             let c2 = ctx.clone();
-            llm::translate_chunks(template, &text, tx, cancel, move || c2.request_repaint());
+            llm::translate_chunks(template, &text, tx, cancel, move || c2.request_repaint(), true);
             engine.touch();
         });
     }
@@ -1150,7 +1263,7 @@ impl TxyneApp {
                     self.focus_input = true;
                     if let Some(s) = sel {
                         self.input = s;
-                        if self.cfg.auto_translate_on_hotkey {
+                        if self.cfg.auto_translate_on_hotkey && !self.working() {
                             self.start_translation();
                         }
                     }
@@ -1299,8 +1412,16 @@ impl TxyneApp {
             self.advance_queue();
         }
         while let Ok(msg) = self.doc_rx.try_recv() {
+            self.read_inflight = self.read_inflight.saturating_sub(1);
+            if self.read_inflight == 0 {
+                self.read_started = None;
+            }
             let id = msg.id;
             let mut translate_now = false;
+            // A read that was stopped (the row went back to Ready) is dropped when its result comes.
+            if self.queue.iter().any(|d| d.id == id && d.status != DocStatus::Reading) {
+                continue;
+            }
             if let Some(d) = self.queue.iter_mut().find(|d| d.id == id) {
                 translate_now = std::mem::take(&mut d.translate_after_read);
                 match msg.result {
@@ -1401,6 +1522,7 @@ impl TxyneApp {
     fn ui_translate(&mut self, ui: &mut egui::Ui) {
         self.update_detection();
         self.update_pdf_views(ui.ctx());
+        self.update_source_image(ui.ctx());
         let pic = self.selected_pic();
         // Language bar
         ui.horizontal(|ui| {
@@ -1447,18 +1569,15 @@ impl TxyneApp {
             lang_combo(ui, "tgt", &mut self.tgt_choice, &tgt_auto, &self.cfg.favorite_langs.clone());
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.working() {
+                if self.working() || self.reading() {
                     if ui.button("⏹ Stop").clicked() {
-                        self.cancel.store(true, Ordering::Relaxed);
-                        self.keep_cancel.store(true, Ordering::Relaxed);
-                        self.pic_cancel.store(true, Ordering::Relaxed);
-                        self.queue_auto = false;
+                        self.stop_all();
                     }
                     // A spinner asks for a repaint every frame; while a picture waits for the model, one a second is enough.
                     if crate::ocr::note().is_empty() {
                         ui.spinner();
                     }
-                    ui.label(RichText::new(&self.phase).weak());
+                    ui.label(RichText::new(if self.stopping { "Stopping…" } else { self.phase.as_str() }).weak());
                 } else {
                     let b = egui::Button::new(RichText::new("Translate").strong())
                         .fill(accent());
@@ -1496,13 +1615,29 @@ impl TxyneApp {
             ui.vertical(|ui| {
                 ui.set_width(pane_w);
                 egui::Frame::group(ui.style()).show(ui, |ui| {
-                    egui::ScrollArea::vertical().id_salt("in").max_height(pane_h - 16.0).show(ui, |ui| {
+                    ui.set_min_height(pane_h - 16.0);
+                    egui::ScrollArea::vertical().id_salt("in").max_height(pane_h - 16.0).auto_shrink([false, false]).show(ui, |ui| {
                         if let Some(pt) = &pic {
                             ui.add(egui::Image::new(&pt.src).max_size(egui::vec2(ui.available_width(), pane_h - 24.0)));
                             return;
                         }
                         if let Some(view) = self.pdf_src.as_ref() {
                             crate::pdfview::show(ui, view, pane_w - 24.0);
+                            return;
+                        }
+                        if let Some((_, tex)) = &self.src_image {
+                            ui.add(egui::Image::new(tex).max_size(egui::vec2(ui.available_width(), pane_h - 24.0)));
+                            return;
+                        }
+                        // A finished row shown while another file runs: its text, read-only.
+                        if let Some(d) = self.peek_row() {
+                            let mut shown = d.text.as_str();
+                            ui.add(
+                                egui::TextEdit::multiline(&mut shown)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(((pane_h - 20.0) / 18.0) as usize)
+                                    .frame(egui::Frame::NONE),
+                            );
                             return;
                         }
                         let te = egui::TextEdit::multiline(&mut self.input)
@@ -1578,14 +1713,14 @@ impl TxyneApp {
                             crate::pdfview::show(ui, view, pane_w - 24.0);
                             return;
                         }
-                        if self.pdf_src.is_some() && self.output.is_empty() {
+                        if self.pdf_src.is_some() && self.shown_output().is_empty() {
                             ui.label(RichText::new(self.pane_hint()).weak());
                             return;
                         }
                         if self.selected.and_then(|i| self.queue.get(i)).is_some_and(|d| d.kept.is_some()) {
                             ui.label(RichText::new("Translated in the file's own format. Save translation writes it.").weak().small());
                         }
-                        let mut shown = self.output.as_str();
+                        let mut shown: &str = self.shown_output();
                         let te = egui::TextEdit::multiline(&mut shown)
                             .hint_text(self.pane_hint())
                             .desired_width(f32::INFINITY)
@@ -1594,24 +1729,29 @@ impl TxyneApp {
                         ui.add(te);
                     });
                 });
+                // An error gets its own line, so it never runs under the buttons on this row.
+                if let Some(e) = &self.error {
+                    err_label(ui, format!("⚠ {e}"));
+                }
                 ui.horizontal(|ui| {
                     if let Some(n) = &self.picture_note {
                         ui.label(RichText::new(n).weak());
                     }
-                    if let Some(e) = &self.error {
-                        err_label(ui, format!("⚠ {e}"));
-                    } else if self.keep_rx.is_some() {
-                        // The status of the job is on the file's row.
-                    } else if let Some(text) = &self.keep_status {
-                        ui.label(RichText::new(text.as_str()).weak().small());
+                    if self.error.is_none() {
+                        if self.keep_rx.is_some() {
+                            // The status of the job is on the file's row.
+                        } else if let Some(text) = &self.keep_status {
+                            ui.label(RichText::new(text.as_str()).weak().small());
+                        }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(!self.output.is_empty(), egui::Button::new("📋 Copy")).clicked() {
-                            ui.ctx().copy_text(self.output.clone());
+                        let shown_text = self.shown_output().to_string();
+                        if ui.add_enabled(!shown_text.is_empty(), egui::Button::new("📋 Copy")).clicked() {
+                            ui.ctx().copy_text(shown_text.clone());
                         }
                         // A finished file or picture row is previewed in its own program; text uses the Preview window.
                         let has_file = self.selected_result_row().is_some();
-                        if ui.add_enabled(has_file || !self.output.is_empty(), egui::Button::new("Preview")).clicked() {
+                        if ui.add_enabled(has_file || !shown_text.is_empty(), egui::Button::new("Preview")).clicked() {
                             if has_file {
                                 if let Err(e) = self.open_result_preview() {
                                     self.error = Some(e);
@@ -1632,6 +1772,12 @@ impl TxyneApp {
                                     self.error = Some(e);
                                 }
                             }
+                        } else if let Some(i) = self.peek_index() {
+                            // A finished row shown while another file runs: its own translation is saved.
+                            let has_out = self.queue[i].kept.is_some() || !self.queue[i].output.is_empty();
+                            if ui.add_enabled(has_out, egui::Button::new("Save translation")).clicked() {
+                                self.save_queue_item(i);
+                            }
                         } else if self.queue.len() <= 1 && ui.add_enabled(!self.output.is_empty(), egui::Button::new("Save as text")).clicked() {
                             // Save as text beside Preview when only one document (or typed text) is translated.
                             self.save_current_translation();
@@ -1647,6 +1793,28 @@ impl TxyneApp {
                 ui.set_width(width);
                 self.ui_queue(ui);
             });
+        }
+    }
+
+    /// Loads the picture of the selected image file while it is not read yet (text route), so the source pane shows it.
+    /// After OCR the recognised text is shown instead.
+    fn update_source_image(&mut self, ctx: &egui::Context) {
+        let want = self
+            .selected
+            .and_then(|i| self.queue.get(i))
+            .filter(|d| !d.picture_mode && d.text.is_empty() && crate::docs::is_image(&d.source))
+            .map(|d| (d.id, d.source.clone()));
+        match want {
+            Some((id, path)) => {
+                if self.src_image.as_ref().is_none_or(|(k, _)| *k != id) {
+                    self.src_image = image::open(&path).ok().map(|im| {
+                        let rgb = im.to_rgb8();
+                        let ci = egui::ColorImage::from_rgb([rgb.width() as usize, rgb.height() as usize], rgb.as_raw());
+                        (id, ctx.load_texture("image-source-text", ci, egui::TextureOptions::LINEAR))
+                    });
+                }
+            }
+            None => self.src_image = None,
         }
     }
 
@@ -1801,8 +1969,8 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
         let n = self.queue.len();
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("Files: {n}")).strong().small());
-            let pending = self.queue.iter().any(|d| d.is_pending());
-            if ui.add_enabled(!self.working() && pending, egui::Button::new("▶ Translate all").small()).clicked() {
+            let runnable = self.queue.iter().any(|d| d.can_translate());
+            if ui.add_enabled(!self.working() && runnable, egui::Button::new("▶ Translate all").small()).clicked() {
                 translate_all = true;
             }
             // Shown once every translation has finished.
@@ -1824,7 +1992,7 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                 for (i, d) in self.queue.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add_enabled(!self.working(), egui::Button::new("Remove").small()).on_hover_text("Remove from list").clicked() {
+                            if ui.add(egui::Button::new("Remove").small()).on_hover_text("Remove from list (a running file is stopped first)").clicked() {
                                 action = Some((i, QueueAction::Remove));
                             }
                             if d.picture.is_some() {
@@ -1845,10 +2013,18 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                             match &d.status {
                                 DocStatus::Reading => {
                                     let ocr = crate::docs::is_image(&d.source);
-                                    let label = if ocr { format!("Doing OCR… ({})", self.ocr_model_label()) } else { "Reading…".to_string() };
+                                    let label = if self.stopping {
+                                        "Stopping…".to_string()
+                                    } else if ocr {
+                                        format!("Doing OCR… ({})", self.ocr_model_label())
+                                    } else {
+                                        "Reading…".to_string()
+                                    };
                                     ui.label(RichText::new(label).weak().small());
-                                    if crate::ocr::note().is_empty() {
-                                        ui.spinner();
+                                    // Always a spinner and the time, so a read never looks idle.
+                                    ui.spinner();
+                                    if let Some(t) = self.read_started {
+                                        ui.label(RichText::new(format!("{} s", t.elapsed().as_secs())).weak().small());
                                     }
                                 }
                                 DocStatus::ReadFailed(e) | DocStatus::TranslateFailed(e) => {
@@ -1859,8 +2035,16 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                                 }
                                 DocStatus::Translating => {
                                     let note = crate::ocr::note();
-                                    let base = if note.is_empty() { "Translating…".to_string() } else { note };
-                                    let label = match crate::ocr::elapsed() {
+                                    let base = if self.stopping {
+                                        "Stopping…".to_string()
+                                    } else if note.is_empty() {
+                                        "Translating…".to_string()
+                                    } else {
+                                        note
+                                    };
+                                    // A picture job has its own clock; a text translation counts from its start.
+                                    let elapsed = crate::ocr::elapsed().or_else(|| self.trans_started.map(|t| t.elapsed()));
+                                    let label = match elapsed {
                                         Some(d) => format!("{base} · {}", crate::ocr::clock_text(d)),
                                         None => base,
                                     };
@@ -1868,7 +2052,11 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                                     ui.spinner();
                                 }
                                 DocStatus::Done => {
-                                    ui.label(RichText::new("Done").weak().small());
+                                    let done = match d.took {
+                                        Some(t) => format!("Done · {}", crate::ocr::clock_text(t)),
+                                        None => "Done".to_string(),
+                                    };
+                                    ui.label(RichText::new(done).weak().small());
                                 }
                             }
                             // The name comes last and takes the space left over: it starts at the left edge,
@@ -1897,6 +2085,14 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
             self.clear_input();
         }
         if translate_all {
+            // Nothing is waiting, so the finished and failed files go back to Ready and run again.
+            if !self.queue.iter().any(|d| d.is_pending()) {
+                for d in self.queue.iter_mut() {
+                    if matches!(d.status, DocStatus::Done | DocStatus::TranslateFailed(_)) {
+                        d.status = DocStatus::Ready;
+                    }
+                }
+            }
             self.queue_auto = true;
             self.advance_queue();
         }
@@ -1915,32 +2111,19 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                 let text = self.queue[i].output.clone();
                 ui.ctx().copy_text(text);
             }
-            Some((i, QueueAction::Save)) if self.queue[i].picture.is_some() => {
-                let d = &self.queue[i];
-                let (source, png, target) = (d.source.clone(), d.picture.clone().unwrap_or_default(), d.target.clone());
-                if let Err(e) = save_picture(&source, &png, &target) {
-                    self.error = Some(e);
-                }
-            }
-            Some((i, QueueAction::Save)) if self.queue[i].kept.is_some() => {
-                let (source, made) = (self.queue[i].source.clone(), self.queue[i].kept.clone().unwrap_or_default());
-                if let Err(e) = Self::save_made_file(&source, &made) {
-                    self.error = Some(e);
-                }
-            }
-            Some((i, QueueAction::Save)) => {
-                let (source, text, target) = (
-                    self.queue[i].source.clone(),
-                    self.queue[i].output.clone(),
-                    self.queue[i].target.clone(),
-                );
-                if let Err(e) = save_translation(&source, &text, &target) {
-                    self.error = Some(e);
-                }
-            }
+            Some((i, QueueAction::Save)) => self.save_queue_item(i),
             Some((i, QueueAction::Select)) => self.select_queue_item(i),
             Some((i, QueueAction::Remove)) => {
+                if matches!(self.queue[i].status, DocStatus::Translating | DocStatus::Reading) {
+                    self.stop_all();
+                }
                 self.queue.remove(i);
+                // The running text translation keeps its index in step with the list.
+                self.translating = match self.translating {
+                    Some(t) if t == i => None,
+                    Some(t) if t > i => Some(t - 1),
+                    other => other,
+                };
                 match self.selected {
                     Some(sel) if sel == i => {
                         self.selected = None;
@@ -3152,6 +3335,39 @@ impl eframe::App for TxyneApp {
         self.handle_events();
         self.poll_translation();
         self.poll_misc();
+        // Keep each file's start and its time once Done, from the status it has now.
+        for d in self.queue.iter_mut() {
+            match d.status {
+                DocStatus::Reading | DocStatus::Translating => {
+                    if d.took.is_some() {
+                        d.took = None;
+                        d.started = None;
+                    }
+                    d.started.get_or_insert_with(Instant::now);
+                }
+                DocStatus::Done => {
+                    if d.took.is_none() {
+                        d.took = d.started.map(|t| t.elapsed());
+                    }
+                }
+                _ => {
+                    d.started = None;
+                    d.took = None;
+                }
+            }
+        }
+        // When the last running file ends, the panes show the selected row, with its own text and translation.
+        let working_now = self.working();
+        if !working_now && !self.reading() {
+            self.stopping = false;
+        }
+        if self.was_working && !working_now {
+            self.peeking = false;
+            if let Some(i) = self.selected.filter(|&i| i < self.queue.len()) {
+                self.select_queue_item(i);
+            }
+        }
+        self.was_working = working_now;
         self.refresh_resources();
         ctx.set_theme(match self.cfg.theme.as_str() {
             "light" => egui::ThemePreference::Light,
@@ -3200,7 +3416,7 @@ impl eframe::App for TxyneApp {
             }
         }
         // Periodic refresh for status bar / keep-alive. While a picture waits for the model, one frame a second is enough.
-        let slow_wait = !crate::ocr::note().is_empty() || crate::ocr::elapsed().is_some();
+        let slow_wait = self.busy || !crate::ocr::note().is_empty() || crate::ocr::elapsed().is_some();
         ctx.request_repaint_after(Duration::from_secs(if slow_wait { 1 } else { 2 }));
     }
 
@@ -3236,7 +3452,7 @@ impl eframe::App for TxyneApp {
             );
         }
         // Shortcuts
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)) {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)) && !self.working() {
             self.start_translation();
         }
         // Esc minimises to the taskbar ("Hide to system tray when minimized" still applies).
@@ -3296,7 +3512,7 @@ fn bar(ui: &mut egui::Ui, fraction: f32, width: f32, text: impl Into<String>) {
 fn err_label(ui: &mut egui::Ui, text: impl Into<String>) {
     let text: String = text.into();
     let r = ui
-        .add(egui::Label::new(RichText::new(&text).color(Color32::from_rgb(230, 90, 90))).truncate().sense(egui::Sense::click()))
+        .add(egui::Label::new(RichText::new(&text).color(Color32::from_rgb(230, 90, 90))).wrap().sense(egui::Sense::click()))
         .on_hover_text(&text);
     r.context_menu(|ui| {
         if ui.button("Copy").clicked() {
@@ -3476,7 +3692,7 @@ fn read_areas_with_vision(
         };
         let mut png = Vec::new();
         crop.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| e.to_string())?;
-        crate::ocr::set_note(&format!("Reading {} of {n}", i + 1));
+        crate::ocr::set_note(&format!("Reading {} of {n} · {}%", i + 1, i * 100 / n.max(1)));
         let text = match crate::llm::read_image_limited(base, key, model, PROMPT, &png, "image/png", timeout, Some(96)) {
             Ok(t) => t.trim().to_string(),
             Err(e) if format!("{e:#}").contains("returned no text") => String::new(),
@@ -3510,6 +3726,28 @@ fn read_areas_with_vision(
     Ok(lines)
 }
 
+/// Runs the text detector on its own thread, so Stop returns at once. The detector run itself cannot be
+/// interrupted: it finishes in the background and its result is dropped. A new run waits for it (the
+/// detector's session is locked while it runs), so two runs never overlap.
+fn find_boxes_stoppable(img: &image::RgbImage, cancel: &Arc<AtomicBool>) -> Result<Vec<[u32; 4]>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let img = img.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::ocr::find_boxes(&img).map_err(|e| format!("{e:#}")));
+    });
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(result) => return result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Cancelled".into());
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("the text detector stopped".into()),
+        }
+    }
+}
+
 fn translate_picture_image(img: image::RgbImage, cfg: &crate::config::Config, engine: &crate::engine::Engine, cancel: &Arc<AtomicBool>) -> Result<(Vec<u8>, String), String> {
     log::info!("picture: loaded {}x{}", img.width(), img.height());
     if cancel.load(Ordering::Relaxed) {
@@ -3517,7 +3755,13 @@ fn translate_picture_image(img: image::RgbImage, cfg: &crate::config::Config, en
     }
     // The detector gives the positions; the OCR/Vision Model reads each area; if it fails or takes too long,
     // the built-in reader reads the picture instead. The translation model translates the result.
-    let boxes = crate::ocr::find_boxes(&img).map_err(|e| format!("{e:#}"))?;
+    crate::ocr::set_note("Finding text areas…");
+    let detect_started = std::time::Instant::now();
+    let boxes = find_boxes_stoppable(&img, cancel)?;
+    log::info!("picture: detector took {:.2} s", detect_started.elapsed().as_secs_f32());
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
     log::info!("picture: {} text areas found", boxes.len());
     if boxes.is_empty() {
         return Err("no text found in the picture".into());
@@ -3565,7 +3809,8 @@ fn translate_picture_image(img: image::RgbImage, cfg: &crate::config::Config, en
     };
     let translate = |numbered: &str| -> anyhow::Result<String> {
         let (tx, rx) = channel::<LlmEvent>();
-        llm::translate_chunks(template.clone(), numbered, tx, cancel.clone(), || {});
+        crate::ocr::set_note("Translating the text…");
+        llm::translate_chunks(template.clone(), numbered, tx, cancel.clone(), || {}, false);
         let mut out = String::new();
         for ev in rx.try_iter() {
             match ev {
@@ -3658,9 +3903,12 @@ struct KeepJob<'a> {
 impl KeepJob<'_> {
     fn run(&self, ctx: &egui::Context) -> Result<(), String> {
         let cfg = self.cfg;
+        // Each step before the translation reports itself, so the row never shows a bare "Translating…".
+        crate::ocr::set_note("Starting…");
         let (base, key, model) = match cfg.backend {
             Backend::Api => (cfg.api_url.clone(), cfg.api_key.clone(), cfg.api_model.clone()),
             Backend::Local => {
+                crate::ocr::set_note("Starting the model…");
                 self.engine.ensure_running(cfg).map_err(|e| e.to_string())?;
                 (Engine::base_url(cfg), String::new(), cfg.local_model.clone())
             }
@@ -3671,6 +3919,7 @@ impl KeepJob<'_> {
                 let all = lang::all();
                 let codes: Vec<&str> = all.iter().map(|l| l.0.as_str()).collect();
                 let sample: String = self.sample.chars().take(1500).collect();
+                crate::ocr::set_note("Detecting language…");
                 llm::detect_language(&base, &key, &model, &sample, &codes).unwrap_or_else(|_| self.hint.to_string())
             }
         };
@@ -3684,6 +3933,7 @@ impl KeepJob<'_> {
         if ext_of(self.source) == "pdf" && crate::babeldoc::ready() && crate::pdfkeep::has_text_layer(self.source) {
             log::info!("Save with format: PDF through BabelDOC ({src} -> {tgt}, endpoint {base}, model {model})");
             let lang_in = if src.is_empty() { cfg.source_lang.clone() } else { src.clone() };
+            crate::ocr::set_note("Starting BabelDOC…");
             let mut status = |text: &str| {
                 // The row shows the status, with the clock.
                 crate::ocr::set_note(text);
@@ -3702,7 +3952,7 @@ impl KeepJob<'_> {
         let temperature = cfg.temperature;
         let mut ask = |user: &str| llm::complete(&base, &key, &model, &system, user, temperature);
         let mut progress = |done: usize, total: usize| {
-            crate::ocr::set_note(&format!("Translating {done} of {total} parts"));
+            crate::ocr::set_note(&format!("Translating {done} of {total} parts · {}%", done * 100 / total.max(1)));
             ctx.request_repaint();
         };
         let cancel = self.cancel.clone();
@@ -3721,6 +3971,8 @@ impl KeepJob<'_> {
             crate::scanpdf::translate_scan(self.source, self.dst, &mut transcribe, &mut ask, &mut progress, &cancel)
                 .map_err(|e| format!("{e:#}"))?;
         } else {
+            // Until the first part is counted (the file is still being read), say so on the row.
+            crate::ocr::set_note("Reading the file…");
             keepfmt::translate_file(self.source, self.dst, &mut ask, &mut progress, &cancel).map_err(|e| format!("{e:#}"))?;
         }
         self.engine.touch();
@@ -3761,6 +4013,7 @@ fn ocr_endpoint(cfg: &crate::config::Config, engine: &crate::engine::Engine) -> 
                 })?;
                 chosen
             };
+            crate::ocr::set_note("Starting the vision model…");
             engine.ensure_running(&ocr_cfg).map_err(|e| e.to_string())?;
             Ok((crate::engine::Engine::base_url(cfg), String::new(), model))
         }
@@ -3815,6 +4068,9 @@ struct QueuedDoc {
     translate_after_read: bool,
     /// Translated file in its own format (DOCX, PDF with BabelDOC, ...), in a temp folder, once done.
     kept: Option<std::path::PathBuf>,
+    /// When this file started its current run, and how long it took once Done.
+    started: Option<Instant>,
+    took: Option<Duration>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -4206,3 +4462,37 @@ fn build_tray(tx: Sender<AppEvent>, ctx: egui::Context) -> Option<tray_icon::Tra
         .build()
         .ok()
 }
+
+/// True when any job is running or still ending: a translation, a file-format job, or a file being read.
+/// Every way of starting work checks this, so one file runs at a time.
+fn any_job_running<'a>(busy: bool, keep_running: bool, statuses: impl Iterator<Item = &'a DocStatus>, reads_in_flight: usize) -> bool {
+    busy || keep_running || reads_in_flight > 0 || statuses.into_iter().any(|s| matches!(s, DocStatus::Translating | DocStatus::Reading))
+}
+
+#[cfg(test)]
+mod job_guard_tests {
+    use super::*;
+
+    #[test]
+    fn a_reading_file_is_a_running_job() {
+        assert!(any_job_running(false, false, [DocStatus::Reading].iter(), 0));
+    }
+
+    #[test]
+    fn a_read_still_ending_is_a_running_job() {
+        assert!(any_job_running(false, false, [DocStatus::Ready].iter(), 1));
+    }
+
+    #[test]
+    fn a_translation_or_file_job_is_a_running_job() {
+        assert!(any_job_running(true, false, std::iter::empty(), 0));
+        assert!(any_job_running(false, true, std::iter::empty(), 0));
+        assert!(any_job_running(false, false, [DocStatus::Translating].iter(), 0));
+    }
+
+    #[test]
+    fn an_idle_queue_is_free() {
+        assert!(!any_job_running(false, false, [DocStatus::Ready, DocStatus::Done].iter(), 0));
+    }
+}
+
