@@ -24,7 +24,7 @@
 
 ## Jak začít
 
-1. Stáhněte `txyne.exe` a spusťte ho. Instalátor není potřeba.
+1. Stáhněte `.exe` soubor z vydání (například `txyne-0.7.0.exe`) a spusťte ho. Instalátor není potřeba.
 2. V **Settings** nainstalujte engine a v **Models** stáhněte model.
 3. Napište text nebo přetáhněte soubor a přeložte.
 
