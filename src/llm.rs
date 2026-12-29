@@ -45,7 +45,9 @@ fn run(
     cancel: &AtomicBool,
     wake: &dyn Fn(),
     finish: bool,
+    on_out: &dyn Fn(usize),
 ) -> anyhow::Result<(f64, u64)> {
+    let mut streamed = 0usize;
     let body = serde_json::json!({
         "model": if req.model.is_empty() { "default" } else { req.model.as_str() },
         "stream": true,
@@ -131,6 +133,8 @@ fn run(
             }
         }
         if !out.is_empty() {
+            streamed += out.chars().count();
+            on_out(streamed);
             let _ = tx.send(LlmEvent::Token(out));
             wake();
         }
@@ -158,12 +162,32 @@ pub fn translate_chunks(
     tx: Sender<LlmEvent>,
     cancel: Arc<AtomicBool>,
     wake: impl Fn() + Clone,
+    progress: bool,
 ) {
     let mut tokens = 0u64;
     let mut tps = 0.0;
-    for (k, chunk) in split_chunks(text, CHUNK_CHARS).into_iter().enumerate() {
+    let chunks = split_chunks(text, CHUNK_CHARS);
+    let parts = chunks.len();
+    // With progress (the text route, keep formatting off) the row shows an approximate percent
+    // of this file: finished source text plus the output streamed for the current part.
+    // It never goes back and stays below 100 until the job is done.
+    let total: usize = chunks.iter().map(|c| c.chars().count()).sum::<usize>().max(1);
+    let done_chars = std::cell::Cell::new(0usize);
+    let shown = std::cell::Cell::new(0usize);
+    let note_for = |k: usize, pct: usize| -> String {
+        let part = if parts > 1 { format!(" · part {} of {parts}", k + 1) } else { String::new() };
+        format!("Translating ~{pct}%{part}")
+    };
+    for (k, chunk) in chunks.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             break;
+        }
+        let chunk_len = chunk.chars().count().max(1);
+        if progress {
+            crate::ocr::set_note(&note_for(k, shown.get()));
+        } else if parts > 1 {
+            // Only a long text has parts; the row shows "part k of N" for it.
+            crate::ocr::set_note(&format!("Part {} of {parts}", k + 1));
         }
         if k > 0 {
             let _ = tx.send(LlmEvent::Token("\n\n".into()));
@@ -177,18 +201,32 @@ pub fn translate_chunks(
             user: chunk,
             temperature: template.temperature,
         };
-        match run(&req, &tx, &cancel, &wake, false) {
+        let on_out = |streamed: usize| {
+            if !progress {
+                return;
+            }
+            // The output is not yet known in full, so a part counts as at most 95% until it ends.
+            let frac = (streamed as f64 / chunk_len as f64).min(0.95);
+            let pct = ((done_chars.get() as f64 + frac * chunk_len as f64) * 100.0 / total as f64) as usize;
+            let pct = pct.clamp(shown.get(), 99);
+            shown.set(pct);
+            crate::ocr::set_note(&note_for(k, pct));
+        };
+        match run(&req, &tx, &cancel, &wake, false, &on_out) {
             Ok((piece_tps, piece_tokens)) => {
                 tps = piece_tps;
                 tokens += piece_tokens;
+                done_chars.set(done_chars.get() + chunk_len);
             }
             Err(e) => {
+                crate::ocr::set_note("");
                 let _ = tx.send(LlmEvent::Error(e.to_string()));
                 wake();
                 return;
             }
         }
     }
+    crate::ocr::set_note("");
     let _ = tx.send(LlmEvent::Done { tokens_per_sec: tps, tokens });
     wake();
 }
@@ -263,7 +301,7 @@ pub fn complete(
     user: &str,
     temperature: f32,
 ) -> anyhow::Result<String> {
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "model": if model.is_empty() { "default" } else { model },
         "stream": false,
         "temperature": temperature,
@@ -272,20 +310,7 @@ pub fn complete(
             {"role": "user", "content": user},
         ],
     });
-    let mut r = agent()
-        .post(join(base_url, "chat/completions"))
-        .header("Content-Type", "application/json");
-    if !api_key.is_empty() {
-        r = r.header("Authorization", format!("Bearer {api_key}"));
-    }
-    let mut resp = r.send_json(&body)?;
-    if resp.status().as_u16() >= 400 {
-        let code = resp.status().as_u16();
-        let text = resp.body_mut().read_to_string().unwrap_or_default();
-        anyhow::bail!("HTTP {code}: {}", text.chars().take(400).collect::<String>());
-    }
-    let v: serde_json::Value = resp.body_mut().read_json()?;
-    let answer = v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
+    let answer = chat_answer(base_url, api_key, &mut body)?;
     if answer.contains("<think>") && !answer.contains("</think>") {
         anyhow::bail!("model did not finish its answer");
     }
@@ -312,7 +337,77 @@ pub fn list_models(base_url: &str, api_key: &str) -> anyhow::Result<Vec<String>>
         .unwrap_or_default())
 }
 
-/// Reads the text in an image with a vision model (OCR). One request, not streamed.
+thread_local! {
+    /// Stop flag of the job that runs on this thread (set by `set_stop_flag`).
+    static STOP: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Makes the image requests of this thread stop when `flag` is set. A stopped request is streamed, and its
+/// connection is dropped at once, so the server stops generating instead of finishing the answer for nobody.
+pub fn set_stop_flag(flag: Arc<AtomicBool>) {
+    STOP.with(|s| *s.borrow_mut() = Some(flag));
+}
+
+fn stop_flag() -> Option<Arc<AtomicBool>> {
+    STOP.with(|s| s.borrow().clone())
+}
+
+/// True when the job on this thread has been stopped. Long waits (starting the model) check it.
+pub fn stop_requested() -> bool {
+    stop_flag().is_some_and(|f| f.load(Ordering::Relaxed))
+}
+
+/// Sends a chat request and returns the answer text. On a thread with a stop flag the answer is streamed,
+/// and the connection is dropped as soon as the flag is set, so the server stops generating.
+fn chat_answer(base_url: &str, api_key: &str, body: &mut serde_json::Value) -> anyhow::Result<String> {
+    use std::io::Read as _;
+    let stop = stop_flag();
+    if stop.is_some() {
+        body["stream"] = serde_json::json!(true);
+    }
+    let mut r = agent()
+        .post(join(base_url, "chat/completions"))
+        .header("Content-Type", "application/json");
+    if !api_key.is_empty() {
+        r = r.header("Authorization", format!("Bearer {api_key}"));
+    }
+    let mut resp = r.send_json(&*body)?;
+    if resp.status().as_u16() >= 400 {
+        let code = resp.status().as_u16();
+        let mut text = String::new();
+        resp.body_mut().with_config().limit(u64::MAX).reader().read_to_string(&mut text).ok();
+        anyhow::bail!("HTTP {code}: {}", text.chars().take(400).collect::<String>());
+    }
+    match stop {
+        Some(stop) => {
+            let reader = std::io::BufReader::new(resp.body_mut().with_config().limit(u64::MAX).reader());
+            let mut out = String::new();
+            for line in reader.lines() {
+                if stop.load(Ordering::Relaxed) {
+                    // Leaving the loop drops the response, which closes the connection.
+                    anyhow::bail!("Cancelled");
+                }
+                let line = line?;
+                let Some(data) = line.strip_prefix("data:") else { continue };
+                let data = data.trim();
+                if data == "[DONE]" {
+                    break;
+                }
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else { continue };
+                if let Some(t) = v["choices"][0]["delta"]["content"].as_str() {
+                    out.push_str(t);
+                }
+            }
+            Ok(out)
+        }
+        None => {
+            let v: serde_json::Value = resp.body_mut().read_json()?;
+            Ok(v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string())
+        }
+    }
+}
+
+/// Reads the text in an image with a vision model (OCR). One request; streamed only when a stop flag is set.
 /// The image goes inline as a base64 data URL, which Ollama, LM Studio and cloud APIs accept.
 pub fn read_image(
     base_url: &str,
@@ -360,6 +455,10 @@ pub fn read_image_limited(
         body["max_tokens"] = serde_json::json!(n);
         body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
     }
+    let stop = stop_flag();
+    if stop.is_some() {
+        body["stream"] = serde_json::json!(true);
+    }
     let ocr: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(Some(timeout))
@@ -380,27 +479,45 @@ pub fn read_image_limited(
         other => anyhow::anyhow!("Image reading failed: {other}"),
     })?;
     let code = resp.status().as_u16();
-    let mut text = String::new();
-    resp.body_mut()
-        .with_config()
-        .limit(u64::MAX)
-        .reader()
-        .read_to_string(&mut text)?;
-    if code >= 400 {
-        anyhow::bail!("HTTP {code}: {}", text.chars().take(400).collect::<String>());
-    }
-    let v: serde_json::Value = serde_json::from_str(&text)?;
-    let out = v["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    log::info!(
-        "image model {model}: {} characters back, {} tokens written, finish reason {}",
-        out.len(),
-        v["usage"]["completion_tokens"].as_u64().map(|n| n.to_string()).unwrap_or_else(|| "?".into()),
-        v["choices"][0]["finish_reason"].as_str().unwrap_or("?")
-    );
+    let out = if let Some(stop) = stop {
+        if code >= 400 {
+            let mut text = String::new();
+            resp.body_mut().with_config().limit(u64::MAX).reader().read_to_string(&mut text)?;
+            anyhow::bail!("HTTP {code}: {}", text.chars().take(400).collect::<String>());
+        }
+        let reader = std::io::BufReader::new(resp.body_mut().with_config().limit(u64::MAX).reader());
+        let mut out = String::new();
+        for line in reader.lines() {
+            if stop.load(Ordering::Relaxed) {
+                // Leaving the loop drops the response, which closes the connection.
+                anyhow::bail!("Cancelled");
+            }
+            let line = line?;
+            let Some(data) = line.strip_prefix("data:") else { continue };
+            let data = data.trim();
+            if data == "[DONE]" {
+                break;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else { continue };
+            if let Some(t) = v["choices"][0]["delta"]["content"].as_str() {
+                out.push_str(t);
+            }
+        }
+        out.trim().to_string()
+    } else {
+        let mut text = String::new();
+        resp.body_mut()
+            .with_config()
+            .limit(u64::MAX)
+            .reader()
+            .read_to_string(&mut text)?;
+        if code >= 400 {
+            anyhow::bail!("HTTP {code}: {}", text.chars().take(400).collect::<String>());
+        }
+        let v: serde_json::Value = serde_json::from_str(&text)?;
+        v["choices"][0]["message"]["content"].as_str().unwrap_or("").trim().to_string()
+    };
+    log::info!("image model {model}: {} characters back", out.len());
     if out.is_empty() {
         anyhow::bail!("The model returned no text for this image.");
     }
@@ -426,7 +543,7 @@ pub fn detect_language(
     allowed: &[&str],
 ) -> anyhow::Result<String> {
     let sample: String = text.chars().take(600).collect();
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "model": if model.is_empty() { "default" } else { model },
         "stream": false,
         "temperature": 0.0,
@@ -439,18 +556,8 @@ pub fn detect_language(
             {"role": "user", "content": sample},
         ],
     });
-    let mut r = agent()
-        .post(join(base_url, "chat/completions"))
-        .header("Content-Type", "application/json");
-    if !api_key.is_empty() {
-        r = r.header("Authorization", format!("Bearer {api_key}"));
-    }
-    let mut resp = r.send_json(&body)?;
-    if resp.status().as_u16() >= 400 {
-        anyhow::bail!("HTTP {}", resp.status().as_u16());
-    }
-    let v: serde_json::Value = resp.body_mut().read_json()?;
-    let answer = v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_lowercase();
+
+    let answer = chat_answer(base_url, api_key, &mut body)?.to_lowercase();
     // A reasoning block that was cut off before its end holds no answer.
     if answer.contains("<think>") && !answer.contains("</think>") {
         anyhow::bail!("model did not finish its answer");
@@ -577,7 +684,7 @@ mod stream_tests {
             temperature: 0.0,
         };
         let (tx, rx) = channel();
-        translate_chunks(template, &text, tx, Arc::new(AtomicBool::new(false)), || {});
+        translate_chunks(template, &text, tx, Arc::new(AtomicBool::new(false)), || {}, false);
         let mut out = String::new();
         let mut done = false;
         for ev in rx.try_iter() {

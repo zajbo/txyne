@@ -20,7 +20,7 @@ First prepare the branding folder, see [BRANDING.md](BRANDING.md). Then do exact
 1. On the repository page click **Releases** → **Draft a new release**.
 2. In *Choose a tag* type a new number that starts with `v`, for example `v0.3.0`, and click **Create new tag**.
 3. Click **Publish release**.
-4. In the **Actions** tab a build starts by itself. After it turns green, refresh the release page – `txyne-<version>.exe` and `txyne-<version>-win64.zip` are attached.
+4. In the **Actions** tab a build starts by itself. After it turns green, refresh the release page – `txyne-<version>.exe` is attached.
 5. Everybody using Txyne now sees **⬆ New version 0.3.0** in *About*.
 
 > Before publishing, raise the number in the file `Cargo.toml` (line `version = "0.3.0"`) – on GitHub open the file, click the ✏️ pencil, change the number, click **Commit changes**.
