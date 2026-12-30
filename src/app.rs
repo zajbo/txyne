@@ -2343,7 +2343,7 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
             }
             ui.add_space(12.0);
 
-            ui.heading("Hardware");
+            section(ui, "Hardware");
             match (&self.hw, &self.hw_rx) {
                 (_, Some(_)) => {
                     ui.horizontal(|ui| {
