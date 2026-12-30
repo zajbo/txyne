@@ -27,6 +27,12 @@ pub enum AppEvent {
 
 /// Preset in the "Download any model" box: the 7B model, one click to download.
 const DEFAULT_MODEL: &str = "tencent/Hy-MT3-7B-GGUF:Q4_K_M";
+/// The two base models of the all-in-one build: (repo, file pattern, is a vision model that needs its mmproj).
+/// Ornith's mmproj is fetched together with the model by `models::download_model`.
+const BASE_MODELS: [(&str, &str, bool); 2] = [
+    ("tencent/Hy-MT3-7B-GGUF", "Q4_K_M", false),
+    ("ornith-ai/Ornith-1.5-9B-GGUF", "Q4_K_M", true),
+];
 /// Recommended larger model, shown as a hint under the download box.
 const RECOMMENDED_LARGE: &str = "tencent/Hy-MT3-30B-A3B-GGUF:Q4_K_M";
 /// Vision models (with mmproj) suggested for reading images.
@@ -2361,6 +2367,31 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                 }
                 None => {}
             }
+
+            section(ui, "Base models");
+            ui.label(RichText::new("The translation model and the Ornith vision model, with its vision projector (mmproj). About 12 GB in total. Files already downloaded are skipped.").weak().small());
+            ui.add_space(4.0);
+            let busy = self.downloads.iter().any(|(_, p)| !p.finished.load(Ordering::Relaxed));
+            let missing: Vec<(&str, &str)> = BASE_MODELS
+                .iter()
+                .copied()
+                .filter(|(repo, pattern, vision)| match models::is_downloaded(repo, pattern) {
+                    None => true,
+                    Some(file) => *vision && models::mmproj_for(&file).is_none(),
+                })
+                .map(|(repo, pattern, _)| (repo, pattern))
+                .collect();
+            if missing.is_empty() {
+                ui.label(RichText::new("Both base models are downloaded.").weak());
+            } else if ui
+                .add_enabled(!busy, egui::Button::new(format!("⬇ Download base models ({})", missing.len())))
+                .clicked()
+            {
+                for (repo, pattern) in missing {
+                    self.start_model_download(repo.to_string(), pattern.to_string());
+                }
+            }
+            ui.add_space(8.0);
 
             section(ui, "Download any model from Hugging Face");
             ui.label(RichText::new("Paste the full repo name as shown on Hugging Face. Txyne picks Q4_K_M automatically; add :Q8_0 (or another quantization) to choose one.").weak().small());
