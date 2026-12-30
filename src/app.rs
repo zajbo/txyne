@@ -27,6 +27,15 @@ pub enum AppEvent {
 
 /// Preset in the "Download any model" box: the 7B model, one click to download.
 const DEFAULT_MODEL: &str = "tencent/Hy-MT3-7B-GGUF:Q4_K_M";
+/// Where the "Download and Install all needed" job is: step `index` of `total`, and the progress of that step.
+#[derive(Default)]
+struct DefaultStep {
+    index: usize,
+    total: usize,
+    name: String,
+    sub: Option<Arc<Progress>>,
+}
+
 /// One thing the "Download all" button installs.
 #[derive(Clone)]
 enum DefaultItem {
@@ -204,6 +213,8 @@ pub struct TxyneApp {
     hw: Option<HwInfo>,
     hw_rx: Option<Receiver<HwInfo>>,
     downloads: Vec<(String, Arc<Progress>)>,
+    /// The "Download and Install all needed" job: its overall progress and the step it is on.
+    default_job: Option<(Arc<Progress>, Arc<Mutex<DefaultStep>>)>,
     /// Why the "Download all" button did not start (not enough free space).
     base_space_note: Option<String>,
     engine_dl: Option<Arc<Progress>>,
@@ -374,6 +385,7 @@ impl TxyneApp {
             hw: None,
             hw_rx: None,
             downloads: Vec::new(),
+            default_job: None,
             base_space_note: None,
             engine_dl: None,
             babel_dl: None,
@@ -2318,9 +2330,7 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
 
     fn ui_models(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("Download all");
-            ui.label(RichText::new("Installs what Txyne needs: llama.cpp (CPU and GPU), BabelDOC, the voice model and the two default language models with Ornith's mmproj.").weak().small());
-            ui.add_space(4.0);
+            ui.heading("Download and Install all needed");
             let busy = self.downloads.iter().any(|(_, p)| !p.finished.load(Ordering::Relaxed));
             let todo = self.default_models_todo();
             if todo.is_empty() {
@@ -2329,15 +2339,16 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                 let names: Vec<String> = todo.iter().map(|i| i.name()).collect();
                 let total: u64 = todo.iter().map(|i| i.bytes()).sum();
                 ui.label(RichText::new(format!("Still to install: {}", names.join(", "))).weak().small());
-                ui.label(RichText::new(format!("Needs about {} of free disk space. Items already installed are skipped.", human_bytes(total))).weak().small());
+                ui.label(RichText::new(format!("Needs about {} of free disk space.", human_bytes(total))).weak().small());
                 ui.add_space(4.0);
                 if ui
-                    .add_enabled(!busy, egui::Button::new(format!("⬇ Download all ({})", todo.len())))
+                    .add_enabled(!busy, egui::Button::new("⬇ Download and Install all needed"))
                     .clicked()
                 {
                     self.start_default_models(todo);
                 }
             }
+            self.default_job_ui(ui);
             if let Some(note) = &self.base_space_note {
                 err_label(ui, note.clone());
             }
@@ -2658,6 +2669,7 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
     }
 
     /// Installs everything in `todo` one after another in a single job. Stops at the first failure.
+    /// The step being installed is shown next to the button (see `default_job_ui`).
     fn start_default_models(&mut self, todo: Vec<DefaultItem>) {
         self.base_space_note = None;
         // Free space: the models folder gets the models, Txyne's data folder gets the rest.
@@ -2686,10 +2698,18 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                 }
             }
         }
-        self.start_download("download all".to_string(), move |p| {
-            for item in todo {
-                p.set_label(&format!("Installing {}…", item.name()));
+        let step = Arc::new(Mutex::new(DefaultStep { total: todo.len(), ..Default::default() }));
+        let job_step = step.clone();
+        let p = self.start_download("download all".to_string(), move |p| {
+            for (i, item) in todo.into_iter().enumerate() {
                 let s = Progress::new(&item.name());
+                {
+                    let mut st = job_step.lock().unwrap();
+                    st.index = i + 1;
+                    st.name = item.name();
+                    st.sub = Some(s.clone());
+                }
+                p.set_label(&format!("{} of {}: {}", i + 1, { let t = job_step.lock().unwrap().total; t }, item.name()));
                 match item {
                     DefaultItem::Engine(v) => engine::install(v, s.clone()),
                     DefaultItem::BabelDoc => crate::babeldoc::install(s.clone()),
@@ -2706,6 +2726,41 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
             p.set_label("Everything is installed");
             p.finished.store(true, Ordering::Relaxed);
         });
+        self.default_job = Some((p, step));
+    }
+
+    /// The row next to the button: the step on, its progress bar, or the error.
+    fn default_job_ui(&mut self, ui: &mut egui::Ui) {
+        let Some((p, step)) = &self.default_job else { return };
+        if let Some(e) = p.error() {
+            err_label(ui, format!("Stopped: {e}"));
+            return;
+        }
+        if p.finished.load(Ordering::Relaxed) {
+            ui.label(RichText::new("Everything is installed.").weak());
+            return;
+        }
+        let st = step.lock().unwrap();
+        ui.label(format!("Step {} of {}: {}", st.index.max(1), st.total, if st.name.is_empty() { "starting…".to_string() } else { st.name.clone() }));
+        match &st.sub {
+            Some(sub) if sub.total.load(Ordering::Relaxed) > 0 => {
+                let done = sub.done.load(Ordering::Relaxed);
+                let total = sub.total.load(Ordering::Relaxed);
+                bar(ui, sub.fraction(), 320.0, format!("{} · {} / {}", sub.label(), human_bytes(done), human_bytes(total)));
+            }
+            Some(sub) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(sub.label());
+                });
+            }
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(p.label());
+                });
+            }
+        }
     }
 
     fn start_model_download(&mut self, repo: String, pattern: String) {
@@ -2713,10 +2768,11 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
         self.start_download(repo, move |p| models::download_model(r, pattern, p));
     }
 
-    fn start_download(&mut self, repo: String, job: impl FnOnce(Arc<Progress>) + Send + 'static) {
+    fn start_download(&mut self, repo: String, job: impl FnOnce(Arc<Progress>) + Send + 'static) -> Arc<Progress> {
         let p = Progress::new("Starting…");
         self.downloads.push((repo.clone(), p.clone()));
         let ctx = self.ctx.clone();
+        let p_ret = p.clone();
         std::thread::spawn(move || {
             let p2 = p.clone();
             let h = std::thread::spawn(move || job(p2));
@@ -2726,6 +2782,7 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
             }
             ctx.request_repaint();
         });
+        p_ret
     }
 
     // ------------------------------------------------------------ UI: settings
