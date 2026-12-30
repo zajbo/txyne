@@ -2271,6 +2271,31 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
 
     fn ui_models(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("Download basic models");
+            ui.label(RichText::new("The translation model and the Ornith vision model, with its vision projector (mmproj). About 12 GB in total. Files already downloaded are skipped.").weak().small());
+            ui.add_space(4.0);
+            let busy = self.downloads.iter().any(|(_, p)| !p.finished.load(Ordering::Relaxed));
+            let missing: Vec<(&str, &str)> = BASE_MODELS
+                .iter()
+                .copied()
+                .filter(|(repo, pattern, vision)| match models::is_downloaded(repo, pattern) {
+                    None => true,
+                    Some(file) => *vision && models::mmproj_for(&file).is_none(),
+                })
+                .map(|(repo, pattern, _)| (repo, pattern))
+                .collect();
+            if missing.is_empty() {
+                ui.label(RichText::new("Both base models are downloaded.").weak());
+            } else if ui
+                .add_enabled(!busy, egui::Button::new(format!("⬇ Download basic models ({})", missing.len())))
+                .clicked()
+            {
+                for (repo, pattern) in missing {
+                    self.start_model_download(repo.to_string(), pattern.to_string());
+                }
+            }
+            ui.add_space(12.0);
+
             ui.heading("Hardware");
             match (&self.hw, &self.hw_rx) {
                 (_, Some(_)) => {
@@ -2367,31 +2392,6 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                 }
                 None => {}
             }
-
-            section(ui, "Base models");
-            ui.label(RichText::new("The translation model and the Ornith vision model, with its vision projector (mmproj). About 12 GB in total. Files already downloaded are skipped.").weak().small());
-            ui.add_space(4.0);
-            let busy = self.downloads.iter().any(|(_, p)| !p.finished.load(Ordering::Relaxed));
-            let missing: Vec<(&str, &str)> = BASE_MODELS
-                .iter()
-                .copied()
-                .filter(|(repo, pattern, vision)| match models::is_downloaded(repo, pattern) {
-                    None => true,
-                    Some(file) => *vision && models::mmproj_for(&file).is_none(),
-                })
-                .map(|(repo, pattern, _)| (repo, pattern))
-                .collect();
-            if missing.is_empty() {
-                ui.label(RichText::new("Both base models are downloaded.").weak());
-            } else if ui
-                .add_enabled(!busy, egui::Button::new(format!("⬇ Download base models ({})", missing.len())))
-                .clicked()
-            {
-                for (repo, pattern) in missing {
-                    self.start_model_download(repo.to_string(), pattern.to_string());
-                }
-            }
-            ui.add_space(8.0);
 
             section(ui, "Download any model from Hugging Face");
             ui.label(RichText::new("Paste the full repo name as shown on Hugging Face. Txyne picks Q4_K_M automatically; add :Q8_0 (or another quantization) to choose one.").weak().small());
