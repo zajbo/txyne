@@ -2319,7 +2319,7 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
     fn ui_models(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.heading("Download all");
-            ui.label(RichText::new("The translation model and the Ornith vision model, with its vision projector (mmproj). About 12 GB in total. Files already downloaded are skipped.").weak().small());
+            ui.label(RichText::new("Installs what Txyne needs: llama.cpp (CPU and GPU), BabelDOC, the voice model and the two default language models with Ornith's mmproj.").weak().small());
             ui.add_space(4.0);
             let busy = self.downloads.iter().any(|(_, p)| !p.finished.load(Ordering::Relaxed));
             let todo = self.default_models_todo();
@@ -2327,7 +2327,9 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                 ui.label(RichText::new("Everything Txyne needs is installed.").weak());
             } else {
                 let names: Vec<String> = todo.iter().map(|i| i.name()).collect();
+                let total: u64 = todo.iter().map(|i| i.bytes()).sum();
                 ui.label(RichText::new(format!("Still to install: {}", names.join(", "))).weak().small());
+                ui.label(RichText::new(format!("Needs about {} of free disk space. Items already installed are skipped.", human_bytes(total))).weak().small());
                 ui.add_space(4.0);
                 if ui
                     .add_enabled(!busy, egui::Button::new(format!("⬇ Download all ({})", todo.len())))
@@ -2340,6 +2342,103 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                 err_label(ui, note.clone());
             }
             ui.add_space(12.0);
+
+            ui.heading("Hardware");
+            match (&self.hw, &self.hw_rx) {
+                (_, Some(_)) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Measuring CPU, RAM and memory bandwidth…");
+                    });
+                }
+                (Some(h), None) => {
+                    egui::Grid::new("hw").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+                        ui.label("CPU");
+                        ui.label(format!("{} · {} cores / {} threads · {}", h.cpu, h.cores, h.threads, h.simd));
+                        ui.end_row();
+                        ui.label("RAM");
+                        ui.label(format!("{:.1} GB total · {:.1} GB free", h.ram_total_gb, h.ram_avail_gb));
+                        ui.end_row();
+                        ui.label("Memory bandwidth");
+                        ui.label(format!("{:.1} GB/s (decides CPU token speed)", h.bandwidth_gbs));
+                        ui.end_row();
+                        ui.label("GPU");
+                        ui.label(if h.gpus.is_empty() { "–".to_string() } else { h.gpus.join(", ") });
+                        ui.end_row();
+                    });
+                    if h.has_discrete_gpu() && self.cfg.engine_variant == EngineVariant::Cpu {
+                        ui.label(RichText::new("💡 Discrete GPU found – the Vulkan engine (Settings) may be faster.").color(accent()));
+                    }
+                    if ui.button("Re-run test").clicked() {
+                        self.run_hw_test();
+                    }
+                }
+                (None, None) => {
+                    if ui.button("Test this computer & suggest models").clicked() {
+                        self.run_hw_test();
+                    }
+                }
+            }
+
+            section(ui, "Best translation models for this computer (online)");
+            ui.label(RichText::new("Searches Hugging Face for popular GGUF translation models and keeps the 3 that fit your CPU/RAM/memory speed.").weak().small());
+            if self.hw.is_none() {
+                ui.label(RichText::new("Run the hardware test above first.").weak());
+            } else if self.online_rx.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Searching Hugging Face…");
+                });
+            } else if ui.button("🔎 Find best models online").clicked() {
+                self.start_online_search();
+            }
+            match self.online.clone() {
+                Some(Err(e)) => {
+                    err_label(ui, e);
+                }
+                Some(Ok(v)) if v.is_empty() => {
+                    ui.label("Nothing suitable found.");
+                }
+                Some(Ok(v)) => {
+                    egui::Grid::new("online").num_columns(4).striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
+                        for s in &v {
+                            ui.vertical(|ui| {
+                                ui.set_min_width(340.0);
+                                ui.label(RichText::new(&s.repo).strong());
+                                ui.label(RichText::new(format!("{:.1}B params · ⬇ {} · ♥ {}", s.params_b, s.downloads, s.likes)).weak().small());
+                            });
+                            ui.label(format!("{:.1} GB", s.size_gb));
+                            ui.label(match &self.hw {
+                                Some(h) => format!("~{:.0} tk/s", h.estimate_tps(s.active_gb)),
+                                None => "–".into(),
+                            });
+                            let downloading = self.downloads.iter().any(|(r, _)| *r == s.repo);
+                            if let Some(f) = models::is_downloaded(&s.repo, "Q4_K_M") {
+                                if self.cfg.local_model == f {
+                                    ui.label("✔ in use");
+                                } else if ui.button("Use").clicked() {
+                                    self.cfg.local_model = f.clone();
+                                    self.cfg.backend = Backend::Local;
+                                    self.save();
+                                }
+                                // A vision model without its projector: fetch it from the same repo.
+                                let vision = s.repo.to_lowercase().contains("vl") || s.repo.to_lowercase().contains("vision");
+                                if vision && models::mmproj_for(&f).is_none() && !downloading {
+                                    if ui.small_button("⬇ Vision projector").on_hover_text("Downloads the mmproj file of this model").clicked() {
+                                        self.start_projector_download(s.repo.clone(), f.clone());
+                                    }
+                                }
+                            } else if downloading {
+                                ui.label("downloading…");
+                            } else if ui.button("⬇ Download").clicked() {
+                                self.start_model_download(s.repo.clone(), "Q4_K_M".into());
+                            }
+                            ui.end_row();
+                        }
+                    });
+                }
+                None => {}
+            }
 
             section(ui, "Download any model from Hugging Face");
             ui.label(RichText::new("Paste the full repo name as shown on Hugging Face. Txyne picks Q4_K_M automatically; add :Q8_0 (or another quantization) to choose one.").weak().small());
