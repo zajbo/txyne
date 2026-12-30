@@ -65,7 +65,7 @@ Copy-Item $dll.FullName (Join-Path $voice "onnxruntime.dll")
 
 $model = Join-Path $voice "model"
 New-Item -ItemType Directory -Force $model | Out-Null
-$tree = Invoke-RestMethod -Uri "https://huggingface.co/api/models/$VoiceRepo/tree/$VoiceRev?recursive=true"
+$tree = Invoke-RestMethod -Uri "https://huggingface.co/api/models/$VoiceRepo/tree/$VoiceRev"
 $have = @($tree | ForEach-Object { $_.path })
 foreach ($f in @("vocab.txt", "encoder-model.int8.onnx", "decoder_joint-model.int8.onnx", "nemo128.onnx")) {
     if ($have -notcontains $f) { throw "$f missing in $VoiceRepo@$VoiceRev" }
