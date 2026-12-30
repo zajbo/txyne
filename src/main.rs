@@ -4,7 +4,6 @@
 mod app;
 mod applog;
 mod babeldoc;
-mod bundle;
 mod brand;
 mod canary;
 mod config;

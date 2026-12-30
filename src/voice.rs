@@ -217,12 +217,6 @@ pub fn ensure_ort(p: &Progress) -> anyhow::Result<()> {
     if ort_dll().exists() {
         return Ok(());
     }
-    // All-in-one build: the library is in the bundle.
-    if let Some(src) = crate::bundle::dir().map(|b| b.join("voice").join(ort_dll().file_name().unwrap_or_default())).filter(|f| f.exists()) {
-        std::fs::create_dir_all(voice_dir())?;
-        std::fs::copy(src, ort_dll())?;
-        return Ok(());
-    }
     let name = format!("onnxruntime-win-x64-{ORT_VERSION}");
     let url = format!("https://github.com/microsoft/onnxruntime/releases/download/v{ORT_VERSION}/{name}.zip");
     p.set_label("Downloading ONNX Runtime…");
@@ -241,15 +235,6 @@ pub fn ensure_ort(p: &Progress) -> anyhow::Result<()> {
 /// Download ONNX Runtime DLL + the speech model `spec`. Worker thread.
 pub fn install(spec: String, p: Arc<Progress>) {
     let r = (|| -> anyhow::Result<()> {
-        // All-in-one build: the default speech model is in the bundle, so copy it instead of downloading.
-        if spec.trim() == DEFAULT_VOICE_MODEL {
-            if let Some(src) = crate::bundle::dir().map(|b| b.join("voice").join("model")).filter(|s| s.join(COMPLETE_MARKER).exists()) {
-                p.set_label("Installing the speech model from the bundle…");
-                crate::bundle::copy_tree(&src, &model_dir(&spec))?;
-                ensure_ort(&p)?;
-                return Ok(());
-            }
-        }
         let (repo, rev) = parse_spec(&spec).ok_or_else(|| anyhow::anyhow!("Invalid model name '{spec}' – use owner/repo"))?;
         // 1) Model file list first, so a typo fails fast.
         p.set_label(&format!("Resolving {repo}…"));

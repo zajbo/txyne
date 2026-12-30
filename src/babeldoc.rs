@@ -248,20 +248,6 @@ pub fn switch(p: Arc<Progress>, to: String) {
 }
 
 fn install_inner(p: &Progress) -> Result<()> {
-    // All-in-one build: Python, BabelDOC and its offline assets are in the bundle.
-    if let Some(b) = crate::bundle::dir().filter(|b| b.join("babeldoc").join(VERSION_FILE).is_file()) {
-        p.set_label("Installing BabelDOC from the bundle…");
-        crate::bundle::copy_tree(&b.join("babeldoc"), &dir())?;
-        let assets = b.join("babeldoc-assets");
-        let log = dir().join("install.log");
-        p.set_label("Restoring BabelDOC offline assets…");
-        if let Err(e) = run_python(&["-m", "babeldoc.main", "--restore-offline-assets", &assets.to_string_lossy()], &log) {
-            // Not fatal: BabelDOC downloads what is missing on first use.
-            log::warn!("BabelDOC offline assets could not be restored: {e:#}");
-        }
-        std::fs::write(dir().join(VERSION_FILE), BABELDOC_VERSION)?;
-        return Ok(());
-    }
     let root = dir();
     let _ = std::fs::remove_file(root.join(VERSION_FILE));
     let py = python_dir();

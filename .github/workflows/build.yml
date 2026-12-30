@@ -8,10 +8,6 @@ on:
       brand:
         description: "Branding folder inside /branding (default = Txyne)"
         default: "default"
-      bundle:
-        description: "Also build the all-in-one zip (exe + support files, no models)"
-        type: boolean
-        default: false
   push:
     tags: ["v*"]
 
@@ -40,17 +36,6 @@ jobs:
         with:
           name: txyne-win64-${{ env.TXYNE_BRAND }}
           path: dist/*.exe
-      - name: All-in-one package
-        if: inputs.bundle == true
-        shell: pwsh
-        run: |
-          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-          & scripts/make-bundle.ps1 -Exe target/release/txyne.exe -Version $version -Out dist-all
-      - uses: actions/upload-artifact@v4
-        if: inputs.bundle == true
-        with:
-          name: txyne-all-${{ env.TXYNE_BRAND }}
-          path: dist-all/txyne-all-*.zip
       - name: Attach to GitHub release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2

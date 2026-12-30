@@ -335,13 +335,6 @@ pub fn installed_version(v: EngineVariant) -> Option<String> {
 /// Download + unpack the latest official llama.cpp Windows build. Worker thread.
 pub fn install(v: EngineVariant, p: Arc<Progress>) {
     let r = (|| -> anyhow::Result<()> {
-        // All-in-one build: the engine is in the bundle, so copy it instead of downloading.
-        let server = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
-        if let Some(src) = crate::bundle::dir().map(|b| b.join("engine").join(v.asset_tag())).filter(|s| s.join(server).exists()) {
-            p.set_label(&format!("Installing llama.cpp ({}) from the bundle…", v.label()));
-            crate::bundle::copy_tree(&src, &variant_dir(v))?;
-            return Ok(());
-        }
         p.set_label("Looking up latest llama.cpp release…");
         let want = format!("bin-win-{}-x64.zip", v.asset_tag());
         let (tag, url) = latest_asset(&want).unwrap_or_else(|_| {

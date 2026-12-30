@@ -27,15 +27,54 @@ pub enum AppEvent {
 
 /// Preset in the "Download any model" box: the 7B model, one click to download.
 const DEFAULT_MODEL: &str = "tencent/Hy-MT3-7B-GGUF:Q4_K_M";
-/// The two base models of the all-in-one build: (repo, file pattern, is a vision model that needs its mmproj).
+/// One thing the "Download all" button installs.
+#[derive(Clone)]
+enum DefaultItem {
+    Engine(EngineVariant),
+    BabelDoc,
+    Voice,
+    Model { repo: &'static str, pattern: &'static str, bytes: u64 },
+}
+
+impl DefaultItem {
+    fn name(&self) -> String {
+        match self {
+            DefaultItem::Engine(v) => format!("llama.cpp ({})", v.label()),
+            DefaultItem::BabelDoc => "BabelDOC".into(),
+            DefaultItem::Voice => "Speech model (voice input)".into(),
+            DefaultItem::Model { repo, .. } => repo.to_string(),
+        }
+    }
+    fn bytes(&self) -> u64 {
+        match self {
+            DefaultItem::Engine(_) => ENGINE_BYTES,
+            DefaultItem::BabelDoc => BABELDOC_BYTES,
+            DefaultItem::Voice => VOICE_BYTES,
+            DefaultItem::Model { bytes, .. } => *bytes,
+        }
+    }
+    /// Whether the item goes to the models folder (true) or to Txyne's data folder (false).
+    fn in_models_folder(&self) -> bool {
+        matches!(self, DefaultItem::Model { .. })
+    }
+}
+
+/// The two default language models: (repo, file pattern, is a vision model that needs its mmproj).
 /// Ornith's mmproj is fetched together with the model by `models::download_model`.
 const BASE_MODELS: [(&str, &str, bool); 2] = [
     ("tencent/Hy-MT3-7B-GGUF", "Q4_K_M", false),
     ("ornith-ai/Ornith-1.5-9B-GGUF", "Q4_K_M", true),
 ];
-/// Approximate download sizes in bytes (Hugging Face file sizes, rounded up): Hy-MT3 Q4_K_M 5.15 GB,
-/// Ornith Q4_K_M 5.78 GB, Ornith mmproj BF16 0.92 GB. Used only for the free-space check.
-const BASE_MODEL_BYTES: [u64; 3] = [5_150_000_000, 5_790_000_000, 930_000_000];
+/// Approximate download sizes in bytes, used only for the free-space check. Model sizes are the
+/// Hugging Face file sizes (Hy-MT3 Q4_K_M 5.15 GB, Ornith Q4_K_M 5.79 GB, Ornith mmproj 0.93 GB);
+/// the others are estimates: llama.cpp CPU 28 MB and Vulkan 31 MB, BabelDOC with Python and its
+/// layout model and fonts about 0.6 GB, the speech model with ONNX Runtime about 0.72 GB.
+const ENGINE_BYTES: u64 = 35_000_000;
+const BABELDOC_BYTES: u64 = 600_000_000;
+const VOICE_BYTES: u64 = 720_000_000;
+const HY_MT3_BYTES: u64 = 5_150_000_000;
+const ORNITH_BYTES: u64 = 5_790_000_000;
+const MMPROJ_BYTES: u64 = 930_000_000;
 /// Free space kept on the disk after the download.
 const BASE_SPACE_MARGIN: u64 = 1_000_000_000;
 /// Recommended larger model, shown as a hint under the download box.
@@ -165,7 +204,7 @@ pub struct TxyneApp {
     hw: Option<HwInfo>,
     hw_rx: Option<Receiver<HwInfo>>,
     downloads: Vec<(String, Arc<Progress>)>,
-    /// Why the "Download basic models" button did not start (not enough free space).
+    /// Why the "Download all" button did not start (not enough free space).
     base_space_note: Option<String>,
     engine_dl: Option<Arc<Progress>>,
     /// BabelDOC install progress (About).
@@ -2279,161 +2318,28 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
 
     fn ui_models(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("Download basic models");
+            ui.heading("Download all");
             ui.label(RichText::new("The translation model and the Ornith vision model, with its vision projector (mmproj). About 12 GB in total. Files already downloaded are skipped.").weak().small());
             ui.add_space(4.0);
             let busy = self.downloads.iter().any(|(_, p)| !p.finished.load(Ordering::Relaxed));
-            let missing: Vec<(&str, &str)> = BASE_MODELS
-                .iter()
-                .copied()
-                .filter(|(repo, pattern, vision)| match models::is_downloaded(repo, pattern) {
-                    None => true,
-                    Some(file) => *vision && models::mmproj_for(&file).is_none(),
-                })
-                .map(|(repo, pattern, _)| (repo, pattern))
-                .collect();
-            if missing.is_empty() {
-                ui.label(RichText::new("Both base models are downloaded.").weak());
-            } else if ui
-                .add_enabled(!busy, egui::Button::new(format!("⬇ Download basic models ({})", missing.len())))
-                .clicked()
-            {
-                // Bytes still to download: the models not on disk, plus the mmproj when only it is missing.
-                let mut need: u64 = 0;
-                for (repo, pattern, vision) in BASE_MODELS {
-                    match models::is_downloaded(repo, pattern) {
-                        None => {
-                            need += BASE_MODEL_BYTES[if vision { 1 } else { 0 }];
-                            if vision {
-                                need += BASE_MODEL_BYTES[2];
-                            }
-                        }
-                        Some(file) if vision && models::mmproj_for(&file).is_none() => need += BASE_MODEL_BYTES[2],
-                        Some(_) => {}
-                    }
-                }
-                let need = need + BASE_SPACE_MARGIN;
-                let folder = models::models_dir_path();
-                match models::free_space(&folder) {
-                    Some(free) if free < need => {
-                        self.base_space_note = Some(format!(
-                            "Not enough free space on the disk with {}: the models need about {} plus {} spare, but only {} is free. Free {} or choose another models folder in Models.",
-                            folder.display(),
-                            human_bytes(need - BASE_SPACE_MARGIN),
-                            human_bytes(BASE_SPACE_MARGIN),
-                            human_bytes(free),
-                            human_bytes(need - free),
-                        ));
-                    }
-                    _ => {
-                        self.base_space_note = None;
-                        for (repo, pattern) in missing {
-                            self.start_model_download(repo.to_string(), pattern.to_string());
-                        }
-                    }
+            let todo = self.default_models_todo();
+            if todo.is_empty() {
+                ui.label(RichText::new("Everything Txyne needs is installed.").weak());
+            } else {
+                let names: Vec<String> = todo.iter().map(|i| i.name()).collect();
+                ui.label(RichText::new(format!("Still to install: {}", names.join(", "))).weak().small());
+                ui.add_space(4.0);
+                if ui
+                    .add_enabled(!busy, egui::Button::new(format!("⬇ Download all ({})", todo.len())))
+                    .clicked()
+                {
+                    self.start_default_models(todo);
                 }
             }
             if let Some(note) = &self.base_space_note {
                 err_label(ui, note.clone());
             }
             ui.add_space(12.0);
-
-            ui.heading("Hardware");
-            match (&self.hw, &self.hw_rx) {
-                (_, Some(_)) => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Measuring CPU, RAM and memory bandwidth…");
-                    });
-                }
-                (Some(h), None) => {
-                    egui::Grid::new("hw").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
-                        ui.label("CPU");
-                        ui.label(format!("{} · {} cores / {} threads · {}", h.cpu, h.cores, h.threads, h.simd));
-                        ui.end_row();
-                        ui.label("RAM");
-                        ui.label(format!("{:.1} GB total · {:.1} GB free", h.ram_total_gb, h.ram_avail_gb));
-                        ui.end_row();
-                        ui.label("Memory bandwidth");
-                        ui.label(format!("{:.1} GB/s (decides CPU token speed)", h.bandwidth_gbs));
-                        ui.end_row();
-                        ui.label("GPU");
-                        ui.label(if h.gpus.is_empty() { "–".to_string() } else { h.gpus.join(", ") });
-                        ui.end_row();
-                    });
-                    if h.has_discrete_gpu() && self.cfg.engine_variant == EngineVariant::Cpu {
-                        ui.label(RichText::new("💡 Discrete GPU found – the Vulkan engine (Settings) may be faster.").color(accent()));
-                    }
-                    if ui.button("Re-run test").clicked() {
-                        self.run_hw_test();
-                    }
-                }
-                (None, None) => {
-                    if ui.button("🔍 Test this computer & suggest models").clicked() {
-                        self.run_hw_test();
-                    }
-                }
-            }
-
-            section(ui, "Best translation models for this computer (online)");
-            ui.label(RichText::new("Searches Hugging Face for popular GGUF translation models and keeps the 3 that fit your CPU/RAM/memory speed.").weak().small());
-            if self.hw.is_none() {
-                ui.label(RichText::new("Run the hardware test above first.").weak());
-            } else if self.online_rx.is_some() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Searching Hugging Face…");
-                });
-            } else if ui.button("🔎 Find best models online").clicked() {
-                self.start_online_search();
-            }
-            match self.online.clone() {
-                Some(Err(e)) => {
-                    err_label(ui, e);
-                }
-                Some(Ok(v)) if v.is_empty() => {
-                    ui.label("Nothing suitable found.");
-                }
-                Some(Ok(v)) => {
-                    egui::Grid::new("online").num_columns(4).striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
-                        for s in &v {
-                            ui.vertical(|ui| {
-                                ui.set_min_width(340.0);
-                                ui.label(RichText::new(&s.repo).strong());
-                                ui.label(RichText::new(format!("{:.1}B params · ⬇ {} · ♥ {}", s.params_b, s.downloads, s.likes)).weak().small());
-                            });
-                            ui.label(format!("{:.1} GB", s.size_gb));
-                            ui.label(match &self.hw {
-                                Some(h) => format!("~{:.0} tk/s", h.estimate_tps(s.active_gb)),
-                                None => "–".into(),
-                            });
-                            let downloading = self.downloads.iter().any(|(r, _)| *r == s.repo);
-                            if let Some(f) = models::is_downloaded(&s.repo, "Q4_K_M") {
-                                if self.cfg.local_model == f {
-                                    ui.label("✔ in use");
-                                } else if ui.button("Use").clicked() {
-                                    self.cfg.local_model = f.clone();
-                                    self.cfg.backend = Backend::Local;
-                                    self.save();
-                                }
-                                // A vision model without its projector: fetch it from the same repo.
-                                let vision = s.repo.to_lowercase().contains("vl") || s.repo.to_lowercase().contains("vision");
-                                if vision && models::mmproj_for(&f).is_none() && !downloading {
-                                    if ui.small_button("⬇ Vision projector").on_hover_text("Downloads the mmproj file of this model").clicked() {
-                                        self.start_projector_download(s.repo.clone(), f.clone());
-                                    }
-                                }
-                            } else if downloading {
-                                ui.label("downloading…");
-                            } else if ui.button("⬇ Download").clicked() {
-                                self.start_model_download(s.repo.clone(), "Q4_K_M".into());
-                            }
-                            ui.end_row();
-                        }
-                    });
-                }
-                None => {}
-            }
 
             section(ui, "Download any model from Hugging Face");
             ui.label(RichText::new("Paste the full repo name as shown on Hugging Face. Txyne picks Q4_K_M automatically; add :Q8_0 (or another quantization) to choose one.").weak().small());
@@ -2620,6 +2526,87 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
     fn start_projector_download(&mut self, repo: String, model: String) {
         let r = repo.clone();
         self.start_download(repo, move |p| models::download_projector(r, model, p));
+    }
+
+    /// What the "Download all" button still has to install (skips what is already there).
+    fn default_models_todo(&self) -> Vec<DefaultItem> {
+        let mut todo = Vec::new();
+        for v in [EngineVariant::Cpu, EngineVariant::Vulkan] {
+            if engine::installed_version(v).is_none() {
+                todo.push(DefaultItem::Engine(v));
+            }
+        }
+        if crate::babeldoc::installed_version().is_none() {
+            todo.push(DefaultItem::BabelDoc);
+        }
+        if !voice::is_installed(voice::DEFAULT_VOICE_MODEL) {
+            todo.push(DefaultItem::Voice);
+        }
+        for (repo, pattern, vision) in BASE_MODELS {
+            let main = if repo.starts_with("tencent/") { HY_MT3_BYTES } else { ORNITH_BYTES };
+            match models::is_downloaded(repo, pattern) {
+                None => {
+                    let bytes = if vision { main + MMPROJ_BYTES } else { main };
+                    todo.push(DefaultItem::Model { repo, pattern, bytes });
+                }
+                Some(file) if vision && models::mmproj_for(&file).is_none() => {
+                    todo.push(DefaultItem::Model { repo, pattern, bytes: MMPROJ_BYTES });
+                }
+                Some(_) => {}
+            }
+        }
+        todo
+    }
+
+    /// Installs everything in `todo` one after another in a single job. Stops at the first failure.
+    fn start_default_models(&mut self, todo: Vec<DefaultItem>) {
+        self.base_space_note = None;
+        // Free space: the models folder gets the models, Txyne's data folder gets the rest.
+        let models_need: u64 = todo.iter().filter(|i| i.in_models_folder()).map(|i| i.bytes()).sum();
+        let data_need: u64 = todo.iter().filter(|i| !i.in_models_folder()).map(|i| i.bytes()).sum();
+        let checks = [
+            ("the models folder", models::models_dir_path(), models_need),
+            ("Txyne's data folder", crate::config::data_dir(), data_need),
+        ];
+        for (what, folder, need) in checks {
+            if need == 0 {
+                continue;
+            }
+            let need = need + BASE_SPACE_MARGIN;
+            if let Some(free) = models::free_space(&folder) {
+                if free < need {
+                    self.base_space_note = Some(format!(
+                        "Not enough free space for {what} ({}): about {} is needed plus {} spare, but only {} is free. Free {} or choose another models folder in Models.",
+                        folder.display(),
+                        human_bytes(need - BASE_SPACE_MARGIN),
+                        human_bytes(BASE_SPACE_MARGIN),
+                        human_bytes(free),
+                        human_bytes(need - free),
+                    ));
+                    return;
+                }
+            }
+        }
+        self.start_download("download all".to_string(), move |p| {
+            for item in todo {
+                p.set_label(&format!("Installing {}…", item.name()));
+                let s = Progress::new(&item.name());
+                match item {
+                    DefaultItem::Engine(v) => engine::install(v, s.clone()),
+                    DefaultItem::BabelDoc => crate::babeldoc::install(s.clone()),
+                    DefaultItem::Voice => voice::install(voice::DEFAULT_VOICE_MODEL.to_string(), s.clone()),
+                    DefaultItem::Model { repo, pattern, .. } => {
+                        models::download_model(repo.to_string(), pattern.to_string(), s.clone())
+                    }
+                }
+                if let Some(e) = s.error() {
+                    p.fail(format!("{}: {e}", item.name()));
+                    return;
+                }
+            }
+            p.set_label("Everything is installed");
+            p.finished.store(true, Ordering::Relaxed);
+        });
     }
 
     fn start_model_download(&mut self, repo: String, pattern: String) {
