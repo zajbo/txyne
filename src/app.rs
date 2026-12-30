@@ -33,6 +33,11 @@ const BASE_MODELS: [(&str, &str, bool); 2] = [
     ("tencent/Hy-MT3-7B-GGUF", "Q4_K_M", false),
     ("ornith-ai/Ornith-1.5-9B-GGUF", "Q4_K_M", true),
 ];
+/// Approximate download sizes in bytes (Hugging Face file sizes, rounded up): Hy-MT3 Q4_K_M 5.15 GB,
+/// Ornith Q4_K_M 5.78 GB, Ornith mmproj BF16 0.92 GB. Used only for the free-space check.
+const BASE_MODEL_BYTES: [u64; 3] = [5_150_000_000, 5_790_000_000, 930_000_000];
+/// Free space kept on the disk after the download.
+const BASE_SPACE_MARGIN: u64 = 1_000_000_000;
 /// Recommended larger model, shown as a hint under the download box.
 const RECOMMENDED_LARGE: &str = "tencent/Hy-MT3-30B-A3B-GGUF:Q4_K_M";
 /// Vision models (with mmproj) suggested for reading images.
@@ -160,6 +165,8 @@ pub struct TxyneApp {
     hw: Option<HwInfo>,
     hw_rx: Option<Receiver<HwInfo>>,
     downloads: Vec<(String, Arc<Progress>)>,
+    /// Why the "Download basic models" button did not start (not enough free space).
+    base_space_note: Option<String>,
     engine_dl: Option<Arc<Progress>>,
     /// BabelDOC install progress (About).
     babel_dl: Option<Arc<Progress>>,
@@ -328,6 +335,7 @@ impl TxyneApp {
             hw: None,
             hw_rx: None,
             downloads: Vec::new(),
+            base_space_note: None,
             engine_dl: None,
             babel_dl: None,
             babel_check: Check::default(),
@@ -2290,9 +2298,43 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                 .add_enabled(!busy, egui::Button::new(format!("⬇ Download basic models ({})", missing.len())))
                 .clicked()
             {
-                for (repo, pattern) in missing {
-                    self.start_model_download(repo.to_string(), pattern.to_string());
+                // Bytes still to download: the models not on disk, plus the mmproj when only it is missing.
+                let mut need: u64 = 0;
+                for (repo, pattern, vision) in BASE_MODELS {
+                    match models::is_downloaded(repo, pattern) {
+                        None => {
+                            need += BASE_MODEL_BYTES[if vision { 1 } else { 0 }];
+                            if vision {
+                                need += BASE_MODEL_BYTES[2];
+                            }
+                        }
+                        Some(file) if vision && models::mmproj_for(&file).is_none() => need += BASE_MODEL_BYTES[2],
+                        Some(_) => {}
+                    }
                 }
+                let need = need + BASE_SPACE_MARGIN;
+                let folder = models::models_dir_path();
+                match models::free_space(&folder) {
+                    Some(free) if free < need => {
+                        self.base_space_note = Some(format!(
+                            "Not enough free space on the disk with {}: the models need about {} plus {} spare, but only {} is free. Free {} or choose another models folder in Models.",
+                            folder.display(),
+                            human_bytes(need - BASE_SPACE_MARGIN),
+                            human_bytes(BASE_SPACE_MARGIN),
+                            human_bytes(free),
+                            human_bytes(need - free),
+                        ));
+                    }
+                    _ => {
+                        self.base_space_note = None;
+                        for (repo, pattern) in missing {
+                            self.start_model_download(repo.to_string(), pattern.to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(note) = &self.base_space_note {
+                err_label(ui, note.clone());
             }
             ui.add_space(12.0);
 
