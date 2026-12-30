@@ -2746,7 +2746,7 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
             Some(sub) if sub.total.load(Ordering::Relaxed) > 0 => {
                 let done = sub.done.load(Ordering::Relaxed);
                 let total = sub.total.load(Ordering::Relaxed);
-                bar(ui, sub.fraction(), 320.0, format!("{} · {} / {}", sub.label(), human_bytes(done), human_bytes(total)));
+                bar(ui, sub.fraction(), 520.0, format!("{} · {} / {}", sub.label(), human_bytes(done), human_bytes(total)));
             }
             Some(sub) => {
                 ui.horizontal(|ui| {
