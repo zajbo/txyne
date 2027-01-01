@@ -653,3 +653,13 @@ mod gguf_tests {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+/// Free bytes on the disk that holds `path`: the disk whose mount point is the longest prefix of it.
+pub fn free_space(path: &std::path::Path) -> Option<u64> {
+    let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
+    disks
+        .iter()
+        .filter(|d| path.starts_with(d.mount_point()))
+        .max_by_key(|d| d.mount_point().as_os_str().len())
+        .map(|d| d.available_space())
+}

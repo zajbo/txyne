@@ -27,6 +27,65 @@ pub enum AppEvent {
 
 /// Preset in the "Download any model" box: the 7B model, one click to download.
 const DEFAULT_MODEL: &str = "tencent/Hy-MT3-7B-GGUF:Q4_K_M";
+/// Where the "Download and Install all needed" job is: step `index` of `total`, and the progress of that step.
+#[derive(Default)]
+struct DefaultStep {
+    index: usize,
+    total: usize,
+    name: String,
+    sub: Option<Arc<Progress>>,
+}
+
+/// One thing the "Download all" button installs.
+#[derive(Clone)]
+enum DefaultItem {
+    Engine(EngineVariant),
+    BabelDoc,
+    Voice,
+    Model { repo: &'static str, pattern: &'static str, bytes: u64 },
+}
+
+impl DefaultItem {
+    fn name(&self) -> String {
+        match self {
+            DefaultItem::Engine(v) => format!("llama.cpp ({})", v.label()),
+            DefaultItem::BabelDoc => "BabelDOC".into(),
+            DefaultItem::Voice => "Speech model (voice input)".into(),
+            DefaultItem::Model { repo, .. } => repo.to_string(),
+        }
+    }
+    fn bytes(&self) -> u64 {
+        match self {
+            DefaultItem::Engine(_) => ENGINE_BYTES,
+            DefaultItem::BabelDoc => BABELDOC_BYTES,
+            DefaultItem::Voice => VOICE_BYTES,
+            DefaultItem::Model { bytes, .. } => *bytes,
+        }
+    }
+    /// Whether the item goes to the models folder (true) or to Txyne's data folder (false).
+    fn in_models_folder(&self) -> bool {
+        matches!(self, DefaultItem::Model { .. })
+    }
+}
+
+/// The two default language models: (repo, file pattern, is a vision model that needs its mmproj).
+/// Ornith's mmproj is fetched together with the model by `models::download_model`.
+const BASE_MODELS: [(&str, &str, bool); 2] = [
+    ("tencent/Hy-MT3-7B-GGUF", "Q4_K_M", false),
+    ("ornith-ai/Ornith-1.5-9B-GGUF", "Q4_K_M", true),
+];
+/// Approximate download sizes in bytes, used only for the free-space check. Model sizes are the
+/// Hugging Face file sizes (Hy-MT3 Q4_K_M 5.15 GB, Ornith Q4_K_M 5.79 GB, Ornith mmproj 0.93 GB);
+/// the others are estimates: llama.cpp CPU 28 MB and Vulkan 31 MB, BabelDOC with Python and its
+/// layout model and fonts about 0.6 GB, the speech model with ONNX Runtime about 0.72 GB.
+const ENGINE_BYTES: u64 = 35_000_000;
+const BABELDOC_BYTES: u64 = 600_000_000;
+const VOICE_BYTES: u64 = 720_000_000;
+const HY_MT3_BYTES: u64 = 5_150_000_000;
+const ORNITH_BYTES: u64 = 5_790_000_000;
+const MMPROJ_BYTES: u64 = 930_000_000;
+/// Free space kept on the disk after the download.
+const BASE_SPACE_MARGIN: u64 = 1_000_000_000;
 /// Recommended larger model, shown as a hint under the download box.
 const RECOMMENDED_LARGE: &str = "tencent/Hy-MT3-30B-A3B-GGUF:Q4_K_M";
 /// Vision models (with mmproj) suggested for reading images.
@@ -154,6 +213,10 @@ pub struct TxyneApp {
     hw: Option<HwInfo>,
     hw_rx: Option<Receiver<HwInfo>>,
     downloads: Vec<(String, Arc<Progress>)>,
+    /// The "Download and Install all needed" job: its overall progress and the step it is on.
+    default_job: Option<(Arc<Progress>, Arc<Mutex<DefaultStep>>)>,
+    /// Why the "Download all" button did not start (not enough free space).
+    base_space_note: Option<String>,
     engine_dl: Option<Arc<Progress>>,
     /// BabelDOC install progress (About).
     babel_dl: Option<Arc<Progress>>,
@@ -322,6 +385,8 @@ impl TxyneApp {
             hw: None,
             hw_rx: None,
             downloads: Vec::new(),
+            default_job: None,
+            base_space_note: None,
             engine_dl: None,
             babel_dl: None,
             babel_check: Check::default(),
@@ -2265,7 +2330,31 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
 
     fn ui_models(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("Hardware");
+            ui.heading("Download and Install all needed");
+            let busy = self.downloads.iter().any(|(_, p)| !p.finished.load(Ordering::Relaxed));
+            let todo = self.default_models_todo();
+            if todo.is_empty() {
+                ui.label(RichText::new("Everything Txyne needs is installed.").weak());
+            } else {
+                let names: Vec<String> = todo.iter().map(|i| i.name()).collect();
+                let total: u64 = todo.iter().map(|i| i.bytes()).sum();
+                ui.label(RichText::new(format!("Still to install: {}", names.join(", "))).weak().small());
+                ui.label(RichText::new(format!("Needs about {} of free disk space.", human_bytes(total))).weak().small());
+                ui.add_space(4.0);
+                if ui
+                    .add_enabled(!busy, egui::Button::new("⬇ Download and Install all needed"))
+                    .clicked()
+                {
+                    self.start_default_models(todo);
+                }
+            }
+            self.default_job_ui(ui);
+            if let Some(note) = &self.base_space_note {
+                err_label(ui, note.clone());
+            }
+            ui.add_space(12.0);
+
+            section(ui, "Hardware");
             match (&self.hw, &self.hw_rx) {
                 (_, Some(_)) => {
                     ui.horizontal(|ui| {
@@ -2296,7 +2385,7 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
                     }
                 }
                 (None, None) => {
-                    if ui.button("🔍 Test this computer & suggest models").clicked() {
+                    if ui.button("Test this computer & suggest models").clicked() {
                         self.run_hw_test();
                     }
                 }
@@ -2549,15 +2638,141 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
         self.start_download(repo, move |p| models::download_projector(r, model, p));
     }
 
+    /// What the "Download all" button still has to install (skips what is already there).
+    fn default_models_todo(&self) -> Vec<DefaultItem> {
+        let mut todo = Vec::new();
+        for v in [EngineVariant::Cpu, EngineVariant::Vulkan] {
+            if engine::installed_version(v).is_none() {
+                todo.push(DefaultItem::Engine(v));
+            }
+        }
+        if crate::babeldoc::installed_version().is_none() {
+            todo.push(DefaultItem::BabelDoc);
+        }
+        if !voice::is_installed(voice::DEFAULT_VOICE_MODEL) {
+            todo.push(DefaultItem::Voice);
+        }
+        for (repo, pattern, vision) in BASE_MODELS {
+            let main = if repo.starts_with("tencent/") { HY_MT3_BYTES } else { ORNITH_BYTES };
+            match models::is_downloaded(repo, pattern) {
+                None => {
+                    let bytes = if vision { main + MMPROJ_BYTES } else { main };
+                    todo.push(DefaultItem::Model { repo, pattern, bytes });
+                }
+                Some(file) if vision && models::mmproj_for(&file).is_none() => {
+                    todo.push(DefaultItem::Model { repo, pattern, bytes: MMPROJ_BYTES });
+                }
+                Some(_) => {}
+            }
+        }
+        todo
+    }
+
+    /// Installs everything in `todo` one after another in a single job. Stops at the first failure.
+    /// The step being installed is shown next to the button (see `default_job_ui`).
+    fn start_default_models(&mut self, todo: Vec<DefaultItem>) {
+        self.base_space_note = None;
+        // Free space: the models folder gets the models, Txyne's data folder gets the rest.
+        let models_need: u64 = todo.iter().filter(|i| i.in_models_folder()).map(|i| i.bytes()).sum();
+        let data_need: u64 = todo.iter().filter(|i| !i.in_models_folder()).map(|i| i.bytes()).sum();
+        let checks = [
+            ("the models folder", models::models_dir_path(), models_need),
+            ("Txyne's data folder", crate::config::data_dir(), data_need),
+        ];
+        for (what, folder, need) in checks {
+            if need == 0 {
+                continue;
+            }
+            let need = need + BASE_SPACE_MARGIN;
+            if let Some(free) = models::free_space(&folder) {
+                if free < need {
+                    self.base_space_note = Some(format!(
+                        "Not enough free space for {what} ({}): about {} is needed plus {} spare, but only {} is free. Free {} or choose another models folder in Models.",
+                        folder.display(),
+                        human_bytes(need - BASE_SPACE_MARGIN),
+                        human_bytes(BASE_SPACE_MARGIN),
+                        human_bytes(free),
+                        human_bytes(need - free),
+                    ));
+                    return;
+                }
+            }
+        }
+        let step = Arc::new(Mutex::new(DefaultStep { total: todo.len(), ..Default::default() }));
+        let job_step = step.clone();
+        let p = self.start_download("download all".to_string(), move |p| {
+            for (i, item) in todo.into_iter().enumerate() {
+                let s = Progress::new(&item.name());
+                {
+                    let mut st = job_step.lock().unwrap();
+                    st.index = i + 1;
+                    st.name = item.name();
+                    st.sub = Some(s.clone());
+                }
+                p.set_label(&format!("{} of {}: {}", i + 1, { let t = job_step.lock().unwrap().total; t }, item.name()));
+                match item {
+                    DefaultItem::Engine(v) => engine::install(v, s.clone()),
+                    DefaultItem::BabelDoc => crate::babeldoc::install(s.clone()),
+                    DefaultItem::Voice => voice::install(voice::DEFAULT_VOICE_MODEL.to_string(), s.clone()),
+                    DefaultItem::Model { repo, pattern, .. } => {
+                        models::download_model(repo.to_string(), pattern.to_string(), s.clone())
+                    }
+                }
+                if let Some(e) = s.error() {
+                    p.fail(format!("{}: {e}", item.name()));
+                    return;
+                }
+            }
+            p.set_label("Everything is installed");
+            p.finished.store(true, Ordering::Relaxed);
+        });
+        self.default_job = Some((p, step));
+    }
+
+    /// The row next to the button: the step on, its progress bar, or the error.
+    fn default_job_ui(&mut self, ui: &mut egui::Ui) {
+        let Some((p, step)) = &self.default_job else { return };
+        if let Some(e) = p.error() {
+            err_label(ui, format!("Stopped: {e}"));
+            return;
+        }
+        if p.finished.load(Ordering::Relaxed) {
+            ui.label(RichText::new("Everything is installed.").weak());
+            return;
+        }
+        let st = step.lock().unwrap();
+        ui.label(format!("Step {} of {}: {}", st.index.max(1), st.total, if st.name.is_empty() { "starting…".to_string() } else { st.name.clone() }));
+        match &st.sub {
+            Some(sub) if sub.total.load(Ordering::Relaxed) > 0 => {
+                let done = sub.done.load(Ordering::Relaxed);
+                let total = sub.total.load(Ordering::Relaxed);
+                bar(ui, sub.fraction(), 520.0, format!("{} · {} / {}", sub.label(), human_bytes(done), human_bytes(total)));
+            }
+            Some(sub) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(sub.label());
+                });
+            }
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(p.label());
+                });
+            }
+        }
+    }
+
     fn start_model_download(&mut self, repo: String, pattern: String) {
         let r = repo.clone();
         self.start_download(repo, move |p| models::download_model(r, pattern, p));
     }
 
-    fn start_download(&mut self, repo: String, job: impl FnOnce(Arc<Progress>) + Send + 'static) {
+    fn start_download(&mut self, repo: String, job: impl FnOnce(Arc<Progress>) + Send + 'static) -> Arc<Progress> {
         let p = Progress::new("Starting…");
         self.downloads.push((repo.clone(), p.clone()));
         let ctx = self.ctx.clone();
+        let p_ret = p.clone();
         std::thread::spawn(move || {
             let p2 = p.clone();
             let h = std::thread::spawn(move || job(p2));
@@ -2567,6 +2782,7 @@ fn prompt_editor(ui: &mut egui::Ui, label: &str, text: &mut String, note: &str, 
             }
             ctx.request_repaint();
         });
+        p_ret
     }
 
     // ------------------------------------------------------------ UI: settings
@@ -3437,6 +3653,20 @@ impl eframe::App for TxyneApp {
         if !dropped.is_empty() {
             self.offer_or_start(&ctx, dropped);
         }
+        // Ctrl+V with a picture and no text on the clipboard: egui sends the picture as PasteImage.
+        // It goes into the file list like a dropped file. Text pastes stay with the text fields.
+        let pasted: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::PasteImage(img) => save_pasted_picture(img),
+                    _ => None,
+                })
+                .collect()
+        });
+        if !pasted.is_empty() && self.tab == Tab::Translate && !self.working() {
+            self.offer_or_start(&ctx, pasted);
+        }
         self.ui_babel_offer(&ctx);
         // While a file is held over the window, show where it goes.
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
@@ -3520,6 +3750,18 @@ fn err_label(ui: &mut egui::Ui, text: impl Into<String>) {
             ui.close();
         }
     });
+}
+
+/// A picture pasted with Ctrl+V, saved as a PNG in the temp folder. None if it cannot be saved.
+fn save_pasted_picture(img: &egui::ColorImage) -> Option<std::path::PathBuf> {
+    let [w, h] = img.size();
+    let rgba = image::RgbaImage::from_raw(w as u32, h as u32, img.as_raw().to_vec())?;
+    let dir = std::env::temp_dir().join("txyne-pasted");
+    std::fs::create_dir_all(&dir).ok()?;
+    let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
+    let path = dir.join(format!("pasted-{millis}.png"));
+    rgba.save(&path).ok()?;
+    Some(path)
 }
 
 /// Right-click menu with Paste / Copy / Clear for a text field.
@@ -3809,7 +4051,6 @@ fn translate_picture_image(img: image::RgbImage, cfg: &crate::config::Config, en
     };
     let translate = |numbered: &str| -> anyhow::Result<String> {
         let (tx, rx) = channel::<LlmEvent>();
-        crate::ocr::set_note("Translating the text…");
         llm::translate_chunks(template.clone(), numbered, tx, cancel.clone(), || {}, false);
         let mut out = String::new();
         for ev in rx.try_iter() {
@@ -3826,7 +4067,11 @@ fn translate_picture_image(img: image::RgbImage, cfg: &crate::config::Config, en
         Ok(out)
     };
     crate::ocr::set_note("Translating");
-    let out = crate::imgtrans::translate_image(&img, lines, translate).map_err(|e| format!("{e:#}"))?;
+    let progress = |done: usize, total: usize| {
+        let line = (done + 1).min(total);
+        crate::ocr::set_note(&format!("Translating the text: line {line} of {total}"));
+    };
+    let out = crate::imgtrans::translate_image(&img, lines, translate, progress).map_err(|e| format!("{e:#}"))?;
     crate::ocr::set_note("");
     log::info!("picture: rendered");
     let mut png = Vec::new();
