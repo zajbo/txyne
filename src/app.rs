@@ -3653,6 +3653,20 @@ impl eframe::App for TxyneApp {
         if !dropped.is_empty() {
             self.offer_or_start(&ctx, dropped);
         }
+        // Ctrl+V with a picture and no text on the clipboard: egui sends the picture as PasteImage.
+        // It goes into the file list like a dropped file. Text pastes stay with the text fields.
+        let pasted: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::PasteImage(img) => save_pasted_picture(img),
+                    _ => None,
+                })
+                .collect()
+        });
+        if !pasted.is_empty() && self.tab == Tab::Translate && !self.working() {
+            self.offer_or_start(&ctx, pasted);
+        }
         self.ui_babel_offer(&ctx);
         // While a file is held over the window, show where it goes.
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
@@ -3736,6 +3750,18 @@ fn err_label(ui: &mut egui::Ui, text: impl Into<String>) {
             ui.close();
         }
     });
+}
+
+/// A picture pasted with Ctrl+V, saved as a PNG in the temp folder. None if it cannot be saved.
+fn save_pasted_picture(img: &egui::ColorImage) -> Option<std::path::PathBuf> {
+    let [w, h] = img.size();
+    let rgba = image::RgbaImage::from_raw(w as u32, h as u32, img.as_raw().to_vec())?;
+    let dir = std::env::temp_dir().join("txyne-pasted");
+    std::fs::create_dir_all(&dir).ok()?;
+    let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
+    let path = dir.join(format!("pasted-{millis}.png"));
+    rgba.save(&path).ok()?;
+    Some(path)
 }
 
 /// Right-click menu with Paste / Copy / Clear for a text field.
@@ -4025,7 +4051,6 @@ fn translate_picture_image(img: image::RgbImage, cfg: &crate::config::Config, en
     };
     let translate = |numbered: &str| -> anyhow::Result<String> {
         let (tx, rx) = channel::<LlmEvent>();
-        crate::ocr::set_note("Translating the text…");
         llm::translate_chunks(template.clone(), numbered, tx, cancel.clone(), || {}, false);
         let mut out = String::new();
         for ev in rx.try_iter() {
@@ -4042,7 +4067,11 @@ fn translate_picture_image(img: image::RgbImage, cfg: &crate::config::Config, en
         Ok(out)
     };
     crate::ocr::set_note("Translating");
-    let out = crate::imgtrans::translate_image(&img, lines, translate).map_err(|e| format!("{e:#}"))?;
+    let progress = |done: usize, total: usize| {
+        let line = (done + 1).min(total);
+        crate::ocr::set_note(&format!("Translating the text: line {line} of {total}"));
+    };
+    let out = crate::imgtrans::translate_image(&img, lines, translate, progress).map_err(|e| format!("{e:#}"))?;
     crate::ocr::set_note("");
     log::info!("picture: rendered");
     let mut png = Vec::new();

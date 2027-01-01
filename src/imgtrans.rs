@@ -146,21 +146,33 @@ pub fn render(img: &RgbImage, items: &[(Line, String)]) -> RgbImage {
 /// Full pipeline for one picture. `lines` are where the text is and what it says (from the
 /// bundled OCR or `parse_boxes`); `translate` turns one text into another. All lines go to
 /// `translate` in one numbered request, so the translation keeps the order of the lines.
+/// Lines sent to the model in one request. Short groups let the row show progress ("line X of Y").
+pub const LINES_PER_REQUEST: usize = 10;
+
+/// Translates the lines of a picture in groups of `LINES_PER_REQUEST`, one request after another.
+/// `progress(done, total)` is called before each group with the lines finished so far.
 pub fn translate_image(
     img: &RgbImage,
     lines: Vec<Line>,
     translate: impl Fn(&str) -> anyhow::Result<String>,
+    progress: impl Fn(usize, usize),
 ) -> anyhow::Result<RgbImage> {
     if lines.is_empty() {
         anyhow::bail!("No text lines were found in the picture.");
     }
-    let numbered: String = lines
-        .iter()
-        .enumerate()
-        .map(|(i, l)| format!("{}. {}\n", i + 1, l.text.replace('\n', " ")))
-        .collect();
-    let reply = translate(&numbered)?;
-    let texts = parse_numbered(&reply, lines.len());
+    let total = lines.len();
+    let mut texts: Vec<String> = Vec::with_capacity(total);
+    for group in lines.chunks(LINES_PER_REQUEST) {
+        progress(texts.len(), total);
+        let numbered: String = group
+            .iter()
+            .enumerate()
+            .map(|(i, l)| format!("{}. {}\n", i + 1, l.text.replace('\n', " ")))
+            .collect();
+        let reply = translate(&numbered)?;
+        texts.extend(parse_numbered(&reply, group.len()));
+    }
+    progress(total, total);
     let items: Vec<(Line, String)> = lines.into_iter().zip(texts).collect();
     Ok(render(img, &items))
 }
@@ -434,6 +446,29 @@ mod tests {
     fn numbered_answer_is_read_back_in_order() {
         let reply = "1. Ahoj\n2. Světe\n\n4. Konec";
         assert_eq!(parse_numbered(reply, 4), vec!["Ahoj", "Světe", "", "Konec"]);
+    }
+
+    #[test]
+    fn lines_are_translated_in_groups_with_progress() {
+        let lines: Vec<Line> = (0..25)
+            .map(|i| Line { text: format!("radek {i}"), bbox: [0.0, 0.0, 10.0, 10.0] })
+            .collect();
+        let img = RgbImage::from_pixel(20, 20, image::Rgb([255, 255, 255]));
+        let calls = std::cell::RefCell::new(Vec::new());
+        let seen = std::cell::RefCell::new(Vec::new());
+        let out = translate_image(
+            &img,
+            lines,
+            |numbered| {
+                calls.borrow_mut().push(numbered.lines().count());
+                // Answer every line with its own number, so the order can be checked.
+                Ok(numbered.lines().map(|l| format!("{} x", l)).collect::<Vec<_>>().join("\n"))
+            },
+            |done, total| seen.borrow_mut().push((done, total)),
+        );
+        assert!(out.is_ok());
+        assert_eq!(*calls.borrow(), vec![10, 10, 5]);
+        assert_eq!(*seen.borrow(), vec![(0, 25), (10, 25), (20, 25), (25, 25)]);
     }
 
     #[test]

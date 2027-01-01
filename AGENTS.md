@@ -9,10 +9,11 @@ Txyne is a Windows desktop translator. It is one `txyne-<version>.exe` with no i
 - **Text:** select text in any program and press Ctrl+Alt+T, or type or paste text and press Ctrl+Enter.
 - **Backends:** `Backend::Local` downloads the llama.cpp `llama-server` and runs a GGUF model. `Backend::Api` uses any OpenAI-compatible endpoint.
 - **Documents:** DOCX, ODT, EPUB, PDF, HTML, SRT/VTT and more (`src/docs.rs`).
-- **Pictures and scanned PDFs:** a small built-in detector (`src/ocr.rs`, models in `assets/ocr/`) finds the text areas. The OCR/Vision model reads them, the translation model translates them, and `src/imgtrans.rs` draws the text back in place. This runs when the option "Keep formatting in translated pictures" is on.
+- **Pictures and scanned PDFs:** a small built-in detector (`src/ocr.rs`, models in `assets/ocr/`) finds the text areas. The OCR/Vision model reads them, the translation model translates them, and `src/imgtrans.rs` draws the text back in place. This runs when the option "Keep formatting in translated pictures" is on. The lines go to the model in groups of `LINES_PER_REQUEST` (10), and the row shows "line X of Y". A picture on the clipboard is pasted with Ctrl+V (`egui::Event::PasteImage`, saved to the temp folder as a PNG) and joins the file list like a dropped file. Text pastes go to the text fields as before.
 - **PDFs with a text layer:** BabelDOC keeps the layout when it is installed. It is an optional download in About, pinned to `BABELDOC_VERSION` in `src/babeldoc.rs`, and runs as a subprocess. Without it, `src/pdfkeep.rs` translates the text.
 - **Voice input:** push-to-talk. The default speech model is `DEFAULT_VOICE_MODEL` in `src/voice.rs`, run through `transcribe-rs`. ONNX Runtime is downloaded on first use.
 - **Updates:** from GitHub Releases. About has one update button per component: the program, the llama.cpp engine, the speech model and BabelDOC.
+- **Models tab:** "Download and Install all needed" installs what is missing in one job: llama.cpp (CPU and Vulkan), BabelDOC, the default speech model, and the two default language models with Ornith's mmproj (`default_models_todo`, `start_default_models` in `src/app.rs`). It shows the step and its progress next to the button, and stops at the first failure.
 
 ## Repository layout
 
@@ -104,6 +105,7 @@ Unit tests: `cargo test`. Lint: `cargo clippy`. Keep new code free of warnings.
 - **Model download** uses one text field with the full Hugging Face repo name, for example `tencent/Hy-MT3-7B-GGUF:Q4_K_M`.
 - **Voice model** is user-definable (`cfg.voice_model`, `owner/repo@revision`).
 - **Preview** opens a finished file or picture in its own program, from a temp copy.
+- **Download and Install all needed** is one job and runs the items one after another. Items that are already installed are skipped. The free-space check covers the models folder and Txyne's data folder separately, plus 1 GB spare. The button is disabled while a job runs.
 
 ## Conventions for contributors
 
@@ -113,9 +115,7 @@ Unit tests: `cargo test`. Lint: `cargo clippy`. Keep new code free of warnings.
 - Check facts in the code before writing them into docs. Do not copy numbers or model names from memory.
 - Do not add a dependency without a reason; the binary is meant to stay small.
 
-## Known open issues (as of 0.7.1)
-
-- **Picture translation shows no progress** during the translation step. The text of all areas goes to the model in chunks of up to 3000 characters (`CHUNK_CHARS` in `src/llm.rs`), one request after another. The label is "Translating the text…" with the job's elapsed time, which covers the whole file, not the step. A "chunk k of N" counter is planned for the next version.
+## Known open issues (as of 0.8.1)
 
 - **Voice:** "no speech recognised" was reported on some machines with an earlier model. Confirm on a real Windows machine.
 - **Model downloads** from the Hugging Face CDN cannot be tested in sandboxes that block it.
